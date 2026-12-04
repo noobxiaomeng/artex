@@ -1,0 +1,11 @@
+[Unit]
+Description=Run src-scout selfguard hourly (file baseline + access log scan)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=180
+Persistent=true
+Unit=src-scout-selfguard.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,116 @@
+key: greybox
+order: 4
+name: 白加黑联动
+tagline: 白盒定位、黑盒证伪：用源码把利用链一次打穿
+description: 白加黑模式：已有源码（或部分源码）+ 真实运行环境。白盒负责定位与构造精确 payload，黑盒负责验证可达性与真实影响。两者交替推进，是投入产出比最高的打法。
+category: audit
+entry_box: hybrid
+target_box: hybrid
+exposure: balanced
+profile: general
+fit:
+- 可拿到源码同时能访问真实环境
+- SRC 中命中开源组件后转白盒
+- 需要证明真实影响面的代码审计
+constraints:
+- kind: must
+  text: 真实环境验证前必须确认授权与限速
+- kind: deny
+  text: 禁止在生产环境执行破坏性 payload
+- kind: must
+  text: 源码版本必须与线上版本一致，不一致处需显式标注
+deliverables:
+- 白盒定位清单
+- 黑盒验证流量
+- 真实影响面报告
+default_goal: 产出至少 1 条「源码定位 + 线上验证」闭环的漏洞证据链。
+default_description: 白加黑联动评估：白盒读源码定位漏洞，黑盒在真实环境验证可达性与影响面。
+seed_first_intent: false
+first_intent: 确认线上实例与源码版本一致（指纹 / 版本 / 配置比对），产出「代码行 ↔ 线上行为」映射与版本对照表；本轮不要开始验证漏洞。
+stages:
+- id: gb-sync
+  name: 源码与实例对齐
+  short: 对齐
+  intent: 确认线上版本与源码版本一致，建立「代码行 ↔ 线上行为」映射。
+  box: hybrid
+  actions:
+  - 版本比对
+  - 指纹核对
+  - 配置对照
+  budget: 10
+  deliverables:
+  - 版本对照表
+  gates:
+  - id: gb-sync-done
+    label: 版本一致性已确认
+    kind: evidence
+    manual: false
+    when: "facts > 0"
+    criterion: 源码版本与线上指纹一致；不一致处已标注影响范围。
+- id: gb-locate
+  name: 白盒定位可疑点
+  short: 定位
+  intent: 从源码中圈定 3-5 个最可能可达的高危点，排出验证顺序。
+  box: white
+  actions:
+  - 数据流追踪
+  - 补丁 diff
+  - 危险函数定位
+  budget: 25
+  deliverables:
+  - 待验证清单
+  gates:
+  - id: gb-locate-list
+    label: 验证清单已排序
+    kind: artifact
+    manual: false
+    when: "assets > 0 || intents > 0"
+    criterion: "可疑点按「可达概率 × 危害」排序，每个含文件:行号。"
+- id: gb-verify
+  name: 黑盒线上验证
+  short: 验证
+  intent: 用白盒给出的精确 payload 在真实环境验证，确认可达性与影响。
+  box: hybrid
+  actions:
+  - 定向发包
+  - 绕过 WAF
+  - 影响面取证
+  budget: 45
+  deliverables:
+  - 验证流量
+  - 影响面证明
+  gates:
+  - id: gb-verify-proof
+    label: 闭环证据链
+    kind: evidence
+    manual: true
+    when: "evidenced > 0"
+    criterion: 源码位置 + 线上请求/响应 + 影响证明三者齐全。
+- id: gb-report
+  name: 闭环报告
+  short: 报告
+  intent: 把白盒定位与黑盒证据合并成一份闭环报告。
+  box: hybrid
+  actions:
+  - 撰写报告
+  - 附源码片段与流量
+  budget: 20
+  deliverables:
+  - 闭环报告
+  gates:
+  - id: gb-report-done
+    label: 报告含双层证据
+    kind: artifact
+    manual: true
+    when: "reported > 0 || task_terminal"
+    criterion: 每条漏洞同时给出源码位置与线上验证流量。
+evolutions:
+- id: gb-evo-source
+  trigger: 发现源码版本与线上不一致
+  signals:
+  - 指纹版本不同
+  - 代码分支差异
+  to_mode: code-audit
+  to_box: white
+  action: suggest
+  rationale: 先回到纯白盒把代码审计透彻，避免用错版本得出错误结论。

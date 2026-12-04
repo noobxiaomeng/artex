@@ -1,0 +1,37 @@
+# SRC 档：与通用档相同，仅三处收紧——低危闸、范围外、读失败。
+key: src
+name: SRC
+version: "2026-12-02.2"
+summary: 平台提交导向；低危默认不登记；范围外拒绝
+# 相对通用档因置 true 而收紧的只有这一项：低危默认不登记、不出报告。
+low_severity_gate: true
+prompt: { variant: src, tail: "" }                  # variant 预留，本轮不派生新正文
+rules: { target_destructive_action: "", evidence_only: true }   # evidence_only = 启用「只取证、不深入」规则类（SRC 档只验证、不深入）
+approval: { ask_timeout_seconds: 0, ask_timeout_action: "" }
+scope:
+  out_of_scope_action: deny
+  expansion_action: record
+  load_failure_action: deny
+  require_initial_scope: false
+  exempt_domains:                                   # 与通用档同一张非目标表（设计 §10.8:509）
+    - pypi.org
+    - files.pythonhosted.org
+    - registry.npmjs.org
+    - registry.npmmirror.com
+    - proxy.golang.org
+    - sum.golang.org
+    - github.com
+    - codeload.github.com
+    - raw.githubusercontent.com
+    - objects.githubusercontent.com
+    - mirrors.aliyun.com
+    - mirrors.tuna.tsinghua.edu.cn
+    - deb.debian.org
+    - archive.ubuntu.com
+    - security.ubuntu.com
+    - 1.1.1.1
+    - 8.8.8.8
+    - dns.google
+tools: { disabled_tools: [], disabled_skills: [], disabled_mcp: [] }
+# PoC 知识库：与通用档同一组——SRC 档只给测绘类与验证类，利用类只有红队档看得到。
+poc: { visible_categories: [recon, verify] }

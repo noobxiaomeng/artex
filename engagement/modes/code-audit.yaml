@@ -1,0 +1,166 @@
+key: code-audit
+order: 3
+name: 源码审计
+tagline: 从入口到 Sink 追数据流，只报告能走到利用链的问题
+description: 纯白盒源码审计。以「可控输入 → 危险汇聚点」的数据流为主线，结合框架路由与鉴权中间件判断可达性，最后在真实环境回放验证。产出必须精确到文件与行号。
+category: audit
+entry_box: white
+target_box: hybrid
+exposure: stealth
+profile: general
+fit:
+- 拿到完整源码的授权审计
+- 需要精确到行号的修复建议
+- 开源项目漏洞挖掘
+constraints:
+- kind: deny
+  text: 源码与数据不得外传，禁止提交到公网仓库
+- kind: deny
+  text: 在本地/隔离环境复现，禁止直接对生产环境发包验证
+- kind: must
+  text: 报告必须标注真实可达性，不把「理论存在」当「可利用」
+deliverables:
+- 数据流图
+- "可利用漏洞清单（含文件:行号）"
+- 修复补丁建议
+default_goal: 找出至少 1 条从外部可控输入到危险操作的完整利用链，并给出修复方案。
+default_description: 对提供的源码进行白盒审计，追踪可控输入到危险汇聚点的数据流，输出带行号的可利用链。
+seed_first_intent: false
+first_intent: 确认并获取源码（公开仓库或任务附带的源码目录），产出依赖清单与高危组件、HTTP 入口与鉴权中间件形态、优先审计目录；本轮不要开始挖漏洞。
+stages:
+- id: ca-intake
+  name: 源码与运行时摸底
+  short: 摸底
+  intent: 确认代码版本、依赖清单、部署形态，建立可审计的基线。
+  box: white
+  actions:
+  - 拉取源码
+  - 解析依赖
+  - 识别框架与中间件
+  - 确认入口形态
+  budget: 10
+  deliverables:
+  - 依赖清单
+  - 入口清单
+  gates:
+  - id: ca-intake-dep
+    label: 依赖清单与版本已产出
+    kind: artifact
+    manual: false
+    when: "facts > 0"
+    criterion: 已生成依赖清单（语言生态对应 lock 文件），标注高危组件版本。
+  - id: ca-intake-entry
+    label: 入口形态已确认
+    kind: evidence
+    manual: false
+    when: "assets > 1 || findings > 0"
+    criterion: 已确认 HTTP 入口、鉴权中间件与路由注册方式。
+- id: ca-map
+  name: 路由与鉴权测绘
+  short: 测绘
+  intent: 把全部可外部触达的路由、鉴权装饰、参数绑定方式梳理成攻击面地图。
+  box: white
+  actions:
+  - 路由枚举
+  - 鉴权装饰分析
+  - 参数绑定分析
+  - 文件上传点定位
+  budget: 20
+  deliverables:
+  - 路由鉴权矩阵
+  gates:
+  - id: ca-map-coverage
+    label: 无鉴权路由已穷举
+    kind: evidence
+    manual: false
+    when: "assets > 1 || findings > 0"
+    criterion: 所有未挂鉴权中间件的路由已列出，标注其参数来源。
+- id: ca-sink
+  name: 危险汇聚点扫描
+  short: Sink
+  intent: 围绕 SQL / 命令 / 反序列化 / 模板 / 文件 / SSRF 等汇聚点做定向检索。
+  box: white
+  actions:
+  - 危险函数检索
+  - 第三方组件漏洞匹配
+  - 补丁 diff 对照
+  budget: 20
+  deliverables:
+  - Sink 清单
+  gates:
+  - id: ca-sink-list
+    label: Sink 清单完成
+    kind: artifact
+    manual: false
+    when: "assets > 0 || findings > 0"
+    criterion: 六大类汇聚点均已检索，命中项标注文件与行号。
+- id: ca-flow
+  name: 数据流追踪
+  short: 追踪
+  intent: 从可控输入向 Sink 追踪，排除过滤与转义，只保留真实可达链路。
+  box: white
+  actions:
+  - 污点追踪
+  - 过滤器绕过分析
+  - 编码/解码链路还原
+  budget: 30
+  deliverables:
+  - 数据流图
+  - 候选利用链
+  gates:
+  - id: ca-flow-chain
+    label: 至少 1 条完整可控链路
+    kind: evidence
+    manual: false
+    when: "facts > 0"
+    criterion: 给出 source→sink 的完整调用链，标注过滤点与其绕过方式。
+- id: ca-verify
+  name: 隔离环境复现
+  short: 复现
+  intent: 在本地/隔离环境构造最小 PoC，把静态结论变成可执行证据。
+  box: hybrid
+  actions:
+  - 本地部署
+  - 构造 payload
+  - 抓包留证
+  budget: 15
+  deliverables:
+  - PoC 脚本
+  - 复现流量
+  gates:
+  - id: ca-verify-poc
+    label: PoC 可稳定复现
+    kind: evidence
+    manual: false
+    when: "evidenced > 0"
+    criterion: 同环境连续两次以上成功执行，流量与日志齐全。
+- id: ca-report
+  name: 代码级报告
+  short: 报告
+  intent: "输出带文件:行号、调用链、修复补丁的报告。"
+  box: hybrid
+  actions:
+  - 撰写报告
+  - 生成修复补丁
+  budget: 5
+  deliverables:
+  - 审计报告
+  - 修复补丁
+  gates:
+  - id: ca-report-done
+    label: 报告与补丁齐备
+    kind: artifact
+    manual: true
+    when: "reported > 0 || task_terminal"
+    criterion: "每条漏洞含文件:行号、调用链、PoC、修复 diff。"
+evolutions:
+- id: ca-evo-deploy
+  trigger: 发现源码对应线上实例
+  signals:
+  - 配置文件中生产域名
+  - 发布脚本
+  - CI 配置
+  to_mode: greybox
+  to_box: hybrid
+  action: suggest
+  rationale: 白盒结论在真实实例上验证，可确认可达性并获得真实影响面。

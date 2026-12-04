@@ -1,0 +1,42 @@
+# 通用档（默认档）。本节注释属于定义的一部分，改值前先读设计 §10.6 的三档对照表。
+key: general
+name: 通用
+version: "2026-12-04.1"
+summary: 现行标准渗透：全部等级登记并出报告；范围只记录不拦
+# low_severity_gate 是判定字段，不是装饰：SRC 档置 true 时低危默认不登记、不出报告。
+low_severity_gate: false
+prompt: { variant: "", tail: "" }
+rules: { target_destructive_action: "", evidence_only: true }   # 空 = 保持规则自身动作（deny）；evidence_only = 启用「只取证、不深入」规则类（通用档只验证、不深入）
+approval: { ask_timeout_seconds: 0, ask_timeout_action: "" }   # 0/空 = 用规则或全局设置
+scope:
+  out_of_scope_action: record
+  expansion_action: record
+  load_failure_action: allow
+  require_initial_scope: false
+  # 非目标表（设计 §10.8 控制误报第 2 条：包管理镜像 / 公共 DNS / 代码托管，通用与 SRC 都配上）
+  exempt_domains:
+    - pypi.org
+    - files.pythonhosted.org
+    - registry.npmjs.org
+    - registry.npmmirror.com
+    - proxy.golang.org
+    - sum.golang.org
+    - github.com
+    - codeload.github.com
+    - raw.githubusercontent.com
+    - objects.githubusercontent.com
+    - mirrors.aliyun.com
+    - mirrors.tuna.tsinghua.edu.cn
+    - deb.debian.org
+    - archive.ubuntu.com
+    - security.ubuntu.com
+    - 1.1.1.1
+    - 8.8.8.8
+    - dns.google
+# tools 三张表是判定字段（按工具名 / skill 目录名 / MCP 服务器名精确匹配），不是装饰。
+# 2026-12-04 定：clown-src 是「挖 SRC」才用得上的打法库——它的名字常驻提示词，调用时整篇正文注入并解锁它声明的 MCP；
+# 通用档没有必要带，只在 SRC 档可见。它声明的 MCP 若没有别的保留技能再声明，装配时跟着不连（server/assembly.go）。
+tools: { disabled_tools: [], disabled_skills: [clown-src], disabled_mcp: [] }
+# PoC 知识库：本档位能检索、也能写入的类别（未分类的条目各档都可见；没配置 = 不限）。
+# 通用档只验证、不深入：利用类只给红队档。
+poc: { visible_categories: [recon, verify] }

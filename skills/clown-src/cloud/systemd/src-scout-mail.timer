@@ -1,0 +1,11 @@
+[Unit]
+Description=src-scout mail code fetch every 1 minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+RandomizedDelaySec=10
+Persistent=false
+Unit=src-scout-mail.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=src-scout intel sync (nuclei-templates + SecLists wordlist)
+After=network-online.target
+Wants=network-online.target
+OnFailure=src-scout-failure@%n.service
+
+
+[Service]
+Type=oneshot
+User=scout
+Group=scout
+WorkingDirectory=/opt/src-scout
+Environment=SCOUT_HOME=/opt/src-scout
+ExecStart=/bin/bash /opt/src-scout/intel-sync.sh
+TimeoutStartSec=3600
+Nice=10

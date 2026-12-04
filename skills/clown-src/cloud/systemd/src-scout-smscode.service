@@ -1,0 +1,23 @@
+[Unit]
+Description=src-scout SMS code receiver (localhost only, proxied via nginx https)
+After=network-online.target
+Wants=network-online.target
+OnFailure=src-scout-failure@%n.service
+
+
+[Service]
+Type=simple
+User=scout
+Group=scout
+WorkingDirectory=/opt/src-scout
+Environment=SCOUT_HOME=/opt/src-scout
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/src-scout/smscode.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

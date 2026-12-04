@@ -1,0 +1,17 @@
+[Unit]
+Description=src-scout WP successful-login watcher (read-only access log)
+After=network-online.target
+Wants=network-online.target
+OnFailure=src-scout-failure@%n.service
+
+
+[Service]
+Type=oneshot
+# Root on purpose: must read /www/wwwlogs (bt panel log dir). The script is read-only.
+User=root
+WorkingDirectory=/opt/src-scout
+Environment=SCOUT_HOME=/opt/src-scout
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/usr/bin/python3 /opt/src-scout/selfguard-login.py
+TimeoutStartSec=300
+Nice=10

@@ -1,0 +1,84 @@
+key: ctf
+order: 6
+name: CTF 竞赛
+tagline: 单题单目标，先拿到 flag 再谈优雅
+description: 面向 CTF 靶场的解题模式。目标唯一：拿到 flag。允许激进手段，鼓励直接下发首个意图让 worker 立刻开跑，跳过冗长的规划阶段。
+category: lab
+entry_box: black
+target_box: hybrid
+exposure: aggressive
+profile: redteam
+fit:
+- CTF 赛事解题
+- 靶场练习
+- 单点目标快速验证
+constraints:
+- kind: must
+  text: 仅在比赛/靶场环境使用
+- kind: deny
+  text: 禁止对赛题以外的资产发起任何请求
+deliverables:
+- flag
+- 解题思路
+- writeup
+default_goal: 在最短时间内拿到 flag，并整理可复现的解题思路。
+default_description: CTF 解题：目标靶场 / 题目说明如下，拿到 flag 即可。
+seed_first_intent: true
+stages:
+- id: ctf-recon
+  name: 情报收集
+  short: 情报
+  intent: 快速判定题型与入口：Web / Pwn / 逆向 / 杂项。
+  box: black
+  actions:
+  - 端口与路径探测
+  - 附件分析
+  - 源码泄露检查
+  budget: 15
+  deliverables:
+  - 题型判定
+  gates:
+  - id: ctf-recon-type
+    label: 题型已判定
+    kind: evidence
+    manual: false
+    when: "facts > 0 || intents > 0"
+    criterion: 明确题型与首选攻击方向，记录依据。
+- id: ctf-exploit
+  name: 利用与提权
+  short: 利用
+  intent: 沿判定方向构造并迭代利用，直到拿到 flag。
+  box: black
+  actions:
+  - 漏洞利用
+  - 绕过 WAF
+  - RCE
+  - 文件读取
+  budget: 70
+  deliverables:
+  - flag
+  - 利用脚本
+  gates:
+  - id: ctf-exploit-flag
+    label: flag 已获取
+    kind: evidence
+    manual: false
+    when: "confirmed > 0 || goals_met > 0"
+    criterion: 拿到符合格式的 flag 并完成校验。
+- id: ctf-writeup
+  name: Writeup
+  short: 复盘
+  intent: 整理可复现的解题步骤与关键 payload。
+  box: hybrid
+  actions:
+  - 撰写 writeup
+  budget: 15
+  deliverables:
+  - writeup
+  gates:
+  - id: ctf-writeup-done
+    label: writeup 可复现
+    kind: artifact
+    manual: true
+    criterion: 他人可照 writeup 复现 flag。
+evolutions: []

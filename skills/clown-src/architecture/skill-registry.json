@@ -1,0 +1,172 @@
+{
+  "schema": "clown-src/skill-registry/1",
+  "generated": "2026-10-26",
+  "note": "7 条 specialized lane。统一入口 = 本 skill 的 SKILL.md 主路由 + 本注册表分发。",
+  "lanes": [
+    {
+      "id": "src-hunt-lane",
+      "name": "src-hunt-lane",
+      "display": "SRC 挖掘主链",
+      "path": "lanes/src-hunt-lane/README.md",
+      "triggers": [
+        "挖 某集团/品牌",
+        "挖SRC",
+        "自由跳",
+        "锁面清单",
+        "渗透测试某站/平台"
+      ],
+      "boundaries": "黑盒线上目标主链：种子→资产→进站→finding→报告。白盒源码审计不在此 lane（转 whitebox-0day-audit）。CORS 永不挖。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "type": "知识库/打穿短表.md",
+        "scene": "references/scene/",
+        "playbooks": "references/playbooks/"
+      },
+      "source": "IMAGE-TRANSCRIBED"
+    },
+    {
+      "id": "target-profiling",
+      "name": "target-profiling",
+      "display": "资产画像",
+      "path": "lanes/target-profiling/README.md",
+      "triggers": [
+        "画像",
+        "资产梳理",
+        "子公司域",
+        "种子队列",
+        "FOFA 测绘",
+        "crt 反查",
+        "备案主体"
+      ],
+      "boundaries": "只做资产发现/归类/画像，不进站打点；产出喂给 src-hunt-lane。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "strategy": "references/strategy/recon-passive-board.md",
+        "scene": "references/scene/"
+      },
+      "source": "IMAGE-TRANSCRIBED"
+    },
+    {
+      "id": "api-security",
+      "name": "api-security",
+      "display": "API 安全测试",
+      "path": "lanes/api-security/README.md",
+      "triggers": [
+        "API 测试",
+        "REST 接口",
+        "GraphQL",
+        "openapi/swagger",
+        "微服务网关",
+        "BOLA/BFLA"
+      ],
+      "boundaries": "接口面专项：发现→鉴权矩阵→差分→定级；越权红线认 SKILL.md 红线节与 rules 正文。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "type": [
+          "知识库/api-gateway-test.md",
+          "知识库/graphql-test.md",
+          "知识库/idor-test.md"
+        ],
+        "playbooks": "references/playbooks/api-rest.md"
+      },
+      "source": "IMAGE-TRANSCRIBED"
+    },
+    {
+      "id": "business-logic-attack",
+      "name": "business-logic-attack",
+      "display": "业务逻辑攻击",
+      "path": "lanes/business-logic-attack/README.md",
+      "triggers": [
+        "业务逻辑",
+        "优惠券/积分/支付",
+        "越权下单",
+        "竞态",
+        "验证码",
+        "mass assignment"
+      ],
+      "boundaries": "业务规则滥用面；禁真资损、禁批量、写越权按先加后删自己纪律。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "type": [
+          "知识库/logic-test.md",
+          "知识库/race-condition-test.md"
+        ],
+        "playbooks": "references/playbooks/"
+      },
+      "source": "IMAGE-TRANSCRIBED"
+    },
+    {
+      "id": "sql-injection",
+      "name": "sql-injection",
+      "display": "SQL 注入专项",
+      "path": "lanes/sql-injection/README.md",
+      "triggers": [
+        "SQL 注入",
+        "注入专项",
+        "SQLi 升链",
+        "带外/OOB"
+      ],
+      "boundaries": "注入发现→利用深度→升链（凭据/文件/命令边界）；破坏性利用禁止，OOB 只打自控接收端。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "type": "知识库/injection-test.md",
+        "playbooks": "references/playbooks/"
+      },
+      "source": "IMAGE-TRANSCRIBED"
+    },
+    {
+      "id": "whitebox-0day-audit",
+      "name": "whitebox-0day-audit",
+      "display": "白盒 0day 审计",
+      "path": "lanes/whitebox-0day-audit/README.md",
+      "triggers": [
+        "代码审计",
+        "0day",
+        "白盒审计",
+        "源码审计",
+        "审计这个项目",
+        "Web 框架审计"
+      ],
+      "boundaries": "用户给出 Web 应用/API/后端框架源码才进（Web-only，Kernel/原生/固件不收）；流程正文以 whitebox-audit skill 为准，rules/researcher-blackbox-whitebox.md 为黑白盒衔接总纲；白盒线索可与黑盒 lane 互通（发现互回流水线），不重复派工。",
+      "companion_scripts": [],
+      "kb_refs": {
+        "rules": "rules/researcher-blackbox-whitebox.md"
+      },
+      "source": "RECONSTRUCTED"
+    },
+    {
+      "id": "recon-js-intel",
+      "name": "recon-js-intel",
+      "display": "侦察与 JS 逆向情报",
+      "path": "lanes/recon-js-intel/README.md",
+      "triggers": [
+        "JS 逆向",
+        "找接口",
+        "sourcemap",
+        "前端凭证提取",
+        "侦察方法论"
+      ],
+      "boundaries": "Web 前端情报面：JavaScript/source map、接口与钥匙线索抽取，以及 discovery_mock/authenticated_observe 两种运行时观察；产出（method+path+参数+来源）喂 src-hunt-lane、api-security 与 business-logic-attack。",
+      "companion_scripts": [
+          "bin/js_deobf.py"
+        ],
+      "kb_refs": {
+        "type": [
+          "知识库/js-reverse-guide.md",
+          "知识库/recon-methodology.md",
+          "知识库/sourcemap-leak-test.md"
+        ],
+        "scene": "references/scene/"
+      },
+      "source": "RECONSTRUCTED"
+    }
+  ],
+  "routing_rules": [
+    "输入是集团名/品牌/模糊目标 → src-hunt-lane（自由跳）",
+    "输入是固定 URL 清单/文档 → src-hunt-lane（锁面）+ target-profiling 先行画像",
+    "输入含源码/项目路径 → whitebox-0day-audit",
+    "输入强调某漏洞面（API/逻辑/注入）→ 对应专项 lane，进退边界以 rules 为准",
+    "所有 lane 共用：rules/ 冲突链、vuln-report-format 报告出口、hunt-iter 短表进出、SKILL.md 安全红线"
+  ],
+  "companion_scripts_note": "编排/闸门脚本已随机器强制层退役（语义条文化至 rules/，收工自检见 SKILL.md 末尾）；随包可跑脚本 = scripts/ 轻校验 4 件 + 工具件"
+}

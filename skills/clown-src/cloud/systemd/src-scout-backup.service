@@ -1,0 +1,13 @@
+[Unit]
+Description=src-scout daily data backup (history.db dump + state/last + watch + brute)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=scout
+Group=scout
+WorkingDirectory=/opt/src-scout
+Environment=SCOUT_HOME=/opt/src-scout
+ExecStart=/bin/bash /opt/src-scout/cloud_backup.sh
+TimeoutStartSec=900
+Nice=10

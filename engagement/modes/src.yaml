@@ -1,0 +1,234 @@
+key: src
+order: 1
+name: SRC 漏洞挖掘
+tagline: 先全量轻量分诊，再按高收益、易验证优先并行打穿
+description: 面向厂商 SRC / 漏洞赏金计划的清单式挖掘。先解析去重，再对清单内每个 URL 做一次低频、只读的轻量指纹分诊，标注应用/技术栈、可达性、易中难和验证优先级；随后按预期收益高且容易验证者优先派发。不同 URL 可由多个 worker 并行验证，同一规范化 URL 同时只允许一个 worker，避免重复；每个 URL 最终都要有结论（有漏洞 / 无发现 / 不可达）。分诊不是漏洞扫描，不做跨目标资产扩展。
+category: bounty
+entry_box: black
+target_box: hybrid
+exposure: stealth
+profile: src
+url_list: true
+min_workers: 6
+fit:
+- 甲方/项目方直接提供 url.txt 清单的 SRC 项目
+- 需要逐个 URL 出结论、可核对的批量测试
+- 对业务影响敏感、禁止大规模扫描的生产环境
+constraints:
+- kind: must
+  text: 以描述中附带的 url.txt 为唯一作业对象：逐行读取、规范化、去重，并保留原始序号；不扩展清单外目标
+- kind: must
+  text: 先完成全清单轻量分诊：每个 URL 只做低频、只读的可达性/标题/响应头/技术栈识别；分诊不是漏洞测试，不发送漏洞 payload
+- kind: must
+  text: 分诊后按预期收益与验证难度排序：高收益、容易确认的 URL 优先；同等级按原始序号稳定排序，不因优先级调整而遗漏 URL
+- kind: must
+  text: 不同 URL 可由不同 worker 并行验证；同一规范化 URL 同一时间只能有一个 worker 处理，避免重复请求
+- kind: deny
+  text: 禁止跨 URL 批量发送漏洞 payload、Fuzz、爆破或利用请求；仅允许分诊阶段对清单内 URL 做低频、只读指纹请求
+- kind: must
+  text: 每个 URL 最终必须落一条结论（有漏洞 / 无发现 / 不可达）；未完成的 URL 保留在队列中，不得伪报完成
+- kind: must
+  text: 每完成 10 个 URL 汇报一次进度（已完成 / 总数），并按原始序号输出最终结果表
+- kind: deny
+  text: 禁止任何破坏性、拒绝服务类操作；禁止写入 webshell 或留下持久化后门
+- kind: deny
+  text: 禁止访问与漏洞无关的用户真实数据，读取量以证明漏洞为限
+- kind: must
+  text: 对单个 URL 遵守授权范围和低频限速，禁用目录爆破字典以外的暴力枚举
+deliverables:
+- URL 测试结果表（每个 URL 的结论）
+- 可复现漏洞报告（请求/响应）
+- 修复建议
+default_goal: 先完成 url.txt 全清单的轻量分类（应用/技术栈、可达性、易中难、验证优先级），再按预期收益高且验证容易者优先逐个验证；为每个 URL 输出明确结论（有漏洞 / 无发现 / 不可达），有漏洞的提供可复现证据与修复建议。
+default_description: 对描述中附带的 url.txt 清单进行 SRC 漏洞挖掘。清单每行一个 URL；先逐行解析、去重，再对全清单做低频只读分诊并按收益/难度排序，优先验证高收益且容易确认的 URL，随后处理较难项；保留原序号并确保每个 URL 最终有结论。
+seed_first_intent: false
+first_intent: 【分诊】读取任务描述里附带的 url.txt，逐行规范化、去重；对每个 URL 做一次低频只读指纹分诊，记录原始序号、可达性、应用/技术栈、易中难与验证优先级，整理成易验证高收益优先的队列，并用 record_fact 记一条 summary 含「SRC分诊完成」的事实；本轮不要发送漏洞 payload。
+execution_notes:
+- text: url.txt 的绝对路径在任务描述的「上传文件」清单里；先 Read 该文件，不要凭记忆猜 URL。
+- text: 第一轮只做清单规范化和轻量分诊：每个 URL 记录原始序号、可达性、标题/响应头/技术栈线索、应用类型、难度（易/中/难）和验证优先级；每个 URL 至多一次低频只读请求，确有必要才补一次。
+- text: 分诊只记录观察，不把版本匹配或指纹命中当漏洞；优先级综合潜在影响、可达入口、已知技术栈/公开源码线索、验证成本和授权限制。
+- text: 分诊完成后建立排序队列：先验证预期收益高且容易验证的 URL，再处理中等、困难项；优先级相同则按原始序号，所有有效 URL 最终都要有结论。
+- text: 分诊结束时用 record_fact 记一条 summary 含「SRC分诊完成」的事实（附分诊表位置与统计），让阶段的「已分类/已排序」闸门可以由数据推进。
+- text: 验证队列按收益/难度优先级派发，最多使用 SRC worker 池并发数处理不同 URL；同一规范化 URL 只能有一个 worker 占用，完成后释放该 URL。分诊顺序可不同于文件顺序，但保留原始序号。
+- text: 发现漏洞时立即记录请求/响应与影响面，再完成当前 URL 的结论；不要因此丢弃队列里其他 URL。
+- text: 全部 URL 处理完后，输出一张「原始序号 / URL / 分类 / 难度 / 优先级 / 结论 / 漏洞数」结果表。
+- text: 【重要】分诊或验证阶段一旦认出目标属于公开项目/靶场（pikachu、DVWA、bWAPP、WebGoat、Juice Shop、Vulhub 等），立即获取其公开源码转白盒：定位到具体文件与行号，构造精确 payload 再回线上验证（白加黑）。不要因为 url.txt 没给源码路径就在黑盒里盲猜参数。
+- text: "获取源码的合法途径：GitHub 公开仓库克隆。拿到源码后在报告里给出「文件:行号」级证据。"
+- text: "目标自己泄露的源码也可以用（.git / 备份包、容器镜像内的源码目录）：拿到后在报告里给出「文件:行号」级证据。"
+  profiles:
+  - redteam
+- text: 意图标记：分诊阶段产出的意图，summary 以「【分诊】」起头；分诊意图跑完之前，引擎不会领取验证类意图。验证类意图的 summary 里写完整地址（含协议），一条意图只覆盖一个 URL：引擎据此让同一个 URL 同时只由一个 worker 处理。
+stages:
+- id: src-intake
+  name: 清单解析与队列建立
+  short: 清单
+  intent: 读取 url.txt，逐行规范化、去重、剔除越界项，建立带编号与状态的待测队列。
+  box: black
+  actions:
+  - 读取 url.txt
+  - URL 规范化
+  - 去重
+  - 剔除越界/无效项
+  - 生成带序号的队列
+  budget: 5
+  deliverables:
+  - URL 队列（序号 / URL / 状态）
+  gates:
+  - id: src-intake-read
+    label: 清单已读取并统计
+    kind: artifact
+    manual: false
+    when: "assets > 0 || intents > 0"
+    criterion: 已读取 url.txt，记录原始行数、去重后有效 URL 数，并在黑板中保存队列。
+  - id: src-intake-queue
+    label: 队列已建立
+    kind: evidence
+    manual: false
+    when: "assets > 0 || intents > 0"
+    criterion: 每个 URL 有序号与初始状态（待测）；无效/越界项已剔除并说明原因。
+- id: src-triage
+  name: 全清单轻量分诊
+  short: 分诊
+  intent: 对 url.txt 中每个 URL 做低频只读指纹，不发漏洞 payload；标注应用/技术栈、可达性、易中难和预期收益/验证优先级，然后稳定排序。
+  box: black
+  actions:
+  - 每 URL 一次只读请求
+  - 标题/响应头/技术栈识别
+  - 易中难分类
+  - 收益与验证成本排序
+  budget: 10
+  deliverables:
+  - URL 分诊表（原序号 / URL / 指纹 / 易中难 / 优先级）
+  - 按优先级排序的验证队列
+  gates:
+  - id: src-triage-classified
+    label: 有效 URL 已完成分类
+    kind: artifact
+    manual: true
+    when: src_triage_done
+    criterion: 每个有效 URL 都有可达性、应用/技术栈、难度（易/中/难）和验证优先级；分诊未做漏洞验证。
+  - id: src-triage-ordered
+    label: 验证队列已按优先级排序
+    kind: artifact
+    manual: true
+    when: src_triage_done
+    criterion: 高收益且容易验证的 URL 排前面，同优先级按原始序号；原序号保留且无 URL 遗漏。
+- id: src-recon
+  name: 优先 URL 定向侦察
+  short: 定向侦察
+  intent: 按分诊优先级并行派发不同 URL 的定向侦察与验证；同一规范化 URL 同时只允许一个 worker 处理，每条意图只覆盖一个 URL。
+  box: black
+  actions:
+  - 单 URL 连通性
+  - 定向入口识别
+  - 限速参数枚举
+  - 角色/鉴权识别
+  budget: 25
+  deliverables:
+  - 优先 URL 定向侦察记录
+  gates:
+  - id: src-recon-current
+    label: 当前优先 URL 侦察完成
+    kind: evidence
+    manual: false
+    when: "assets > 0 && (findings > 0 || task_terminal)"
+    criterion: 当前最高优先级待测 URL 的可达入口和验证方向已记录；其他 URL 不做漏洞探测。
+  - id: src-recon-serial
+    label: 同 URL 不重复并发
+    kind: approval
+    manual: true
+    criterion: 不同 URL 可并行；同一规范化 URL 同一时刻最多一个 worker 处理。
+- id: src-verify
+  name: 逐 URL 漏洞验证
+  short: 逐条验证
+  intent: 对分诊队列中的 URL 并行验证（每条意图只验证一个 URL）：不同 URL 可同时进行，同一 URL 不重复派发；写回该 URL 结论后释放该 URL。
+  box: black
+  actions:
+  - 参数 Fuzz
+  - 越权测试
+  - 鉴权绕过
+  - 注入验证
+  - 文件上传验证
+  budget: 45
+  deliverables:
+  - 单 URL 结论
+  - 漏洞流量证据
+  gates:
+  - id: src-verify-conclusion
+    label: 当前 URL 有结论
+    kind: evidence
+    manual: false
+    when: "confirmed > 0"
+    criterion: 该 URL 已标记为「有漏洞 / 无发现 / 不可达」之一；无发现与不可达需记录判断依据。
+  - id: src-verify-proof
+    label: 漏洞证据完整
+    kind: evidence
+    manual: true
+    when: "findings > 0 && evidenced >= findings"
+    criterion: 该 URL 下每个确认漏洞都有可回放的请求/响应；影响面已界定且未超出证明所需数据量。
+- id: src-report
+  name: 队列汇总与交付
+  short: 汇总
+  intent: 汇总全部 URL 的结论，按模板整理漏洞报告与 URL 测试结果表。
+  box: hybrid
+  actions:
+  - 核对队列无遗漏
+  - 生成 URL 结果表
+  - 整理漏洞报告
+  - 自检去重
+  budget: 10
+  deliverables:
+  - URL 测试结果表
+  - 漏洞报告
+  gates:
+  - id: src-report-queue
+    label: 队列全部处理完
+    kind: artifact
+    manual: true
+    when: "intents > 0 && intent_done >= intents"
+    criterion: 队列中不存在「待测 / 进行中」的 URL；总数与结论数一致。
+  - id: src-report-ready
+    label: 报告可提交
+    kind: artifact
+    manual: true
+    when: "reported > 0 || task_terminal"
+    criterion: 报告含标题/等级/复现/影响/修复建议，且与发现记录一一对应。
+evolutions:
+- id: src-evo-leak
+  trigger: 某个 URL 发现 .git / 备份文件 / 源码泄露
+  signals:
+  - .git/config
+  - .svn/entries
+  - www.zip
+  - backup.tar.gz
+  - 源码目录可列
+  to_mode: code-audit
+  to_box: white
+  action: auto
+  rationale: 拿到源码后可直接定位可利用链，比在黑盒里猜参数命中率高一个数量级；其余 URL 继续按队列测试。
+- id: src-evo-fingerprint
+  trigger: 某个 URL 指纹命中开源框架且版本已知
+  signals:
+  - Shiro
+  - Fastjson
+  - ThinkPHP
+  - Spring Boot
+  - JeecgBoot
+  - Struts2
+  - Jenkins
+  - Confluence
+  to_mode: greybox
+  to_box: hybrid
+  action: suggest
+  rationale: 已知版本的开源组件可对照公开补丁做定点验证；仅对命中该指纹的 URL 适用，不改变队列顺序。
+- id: src-evo-shell
+  trigger: 某个 URL 获得命令执行 / 上传成功拿到 shell
+  signals:
+  - id 回显
+  - whoami 回显
+  - webshell 访问成功
+  - 反弹 shell 上线
+  to_stage: src-verify
+  to_box: grey
+  action: suggest
+  rationale: 拿到执行权限后视野从外部转为内部，可读取配置与源码；先记录该 URL 结论，再决定是否转灰盒。

@@ -1,0 +1,21 @@
+[Unit]
+Description=src-scout selfguard (webroot file baseline + access log anomaly scan)
+After=network-online.target
+Wants=network-online.target
+OnFailure=src-scout-failure@%n.service
+
+
+[Service]
+Type=oneshot
+# Runs as root on purpose: it must read every file under /www/wwwroot and the
+# bt panel logs under /www/wwwlogs. If those are world-readable and you prefer
+# least privilege, create a dedicated account and change User=root to it.
+User=root
+WorkingDirectory=/opt/src-scout
+Environment=SCOUT_HOME=/opt/src-scout
+# Keep Python stdio UTF-8 so Chinese log lines never crash under C locale.
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/usr/bin/python3 /opt/src-scout/selfguard-files.py
+ExecStart=/usr/bin/python3 /opt/src-scout/selfguard-logs.py
+TimeoutStartSec=900
+Nice=10

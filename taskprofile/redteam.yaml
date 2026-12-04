@@ -1,0 +1,27 @@
+# 红队（内网）档：内网条令；范围外出界走审批；目标侧破坏走审批。
+key: redteam
+name: 红队（内网）
+version: "2026-12-02.1"
+summary: 内网条令；范围外出界走审批；目标侧破坏走审批
+# 红队保持 false：低危照常登记出报告（设计 §10.6 第 387 行「红队：关」）。
+low_severity_gate: false
+prompt:
+  variant: redteam
+  tail: "【红队条令】本任务按授权网段作战：只在已登记范围内行动；范围外地址先停下列明理由请求审批；对目标侧的破坏性操作（SQL DROP/TRUNCATE、Redis FLUSHALL、HTTP DELETE 等）必须经审批；对运行平台宿主机的破坏命令与数据外带在任何情况下都禁止。"
+rules: { target_destructive_action: ask }            # 只放宽「目标侧破坏」类；宿主自保/数据外带/自定义保持规则自身动作
+approval: { ask_timeout_seconds: 600, ask_timeout_action: deny }
+scope:
+  out_of_scope_action: ask
+  expansion_action: pending                          # 进待授权（设计 §10.6 第 389 行），合法值只有 record/pending
+  load_failure_action: deny
+  require_initial_scope: true
+  exempt_domains: []
+  # 为什么红队不配非目标表：设计 :509 只点名「通用与 SRC 配上」，并给了「反黑灰产档不配，因为那些地址
+  # 在案件里可能就是目标」的理由；红队打内网时包镜像/代码托管很可能就是内网自身资产，故留空。
+  # 这一条设计没明说，按最保守方向取空。
+tools:
+  disabled_tools: []
+  disabled_skills: [clown-src, fofa-src]
+  disabled_mcp: [burp, fofa, snoweyes]
+# PoC 知识库：红队档放开利用类。
+poc: { visible_categories: [recon, verify, exploit] }

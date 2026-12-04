@@ -1,0 +1,10 @@
+[Unit]
+Description=src-scout unit failure alert (%i)
+# P0-7：各 src-scout-*.service 的 OnFailure=src-scout-failure@%n.service 触发本模板。
+# 告警逻辑在 alert_failure.sh（webhook 从 .env 的 DINGTALK_WEBHOOK 读，unit 与脚本都不落密钥）；
+# %i 由 systemd 展开后作为参数传入，避开 ExecStart 的多层引号转义问题。
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/src-scout/alert_failure.sh %i
+TimeoutStartSec=30

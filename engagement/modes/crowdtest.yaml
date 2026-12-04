@@ -1,0 +1,171 @@
+key: crowdtest
+order: 2
+name: 众测冲刺
+tagline: 按漏洞类型抢首杀：高危优先，确认即提交，绝不重复投入
+description: 面向限时众测项目。多数厂商按漏洞类型取「第一个上报」计分（首杀制）：每个类型只认第一个提交的人。打法必须是——先建「漏洞类型×资产」矩阵，高危类型优先，单点快速验证，确认即提交抢首杀，然后立刻切下一个类型；已抢到的类型绝不回头深挖。
+category: bounty
+entry_box: black
+target_box: grey
+exposure: balanced
+profile: general
+fit:
+- 按漏洞类型首杀计分的众测项目（同类型只认第一个上报）
+- 有明确时间窗、需要快速产出多个不同类型漏洞的项目
+- 资产多、需要广度铺开抢窗口期
+constraints:
+- kind: must
+  text: 按「漏洞类型」抢首杀：每个类型只提交第一个确认漏洞，同类型已提交后立即切换下一类型，禁止重复投入
+- kind: must
+  text: 高危类型优先：RCE/命令注入/SQLi/越权/任意文件上传/敏感信息泄露，低危类型放加时补扫
+- kind: must
+  text: 确认即提交：证据满足最小可复现（请求/响应+影响说明）就提交，不等完美报告
+- kind: must
+  text: 发现疑似重复（已被他人提交/已有同类型首杀）立即放弃该组合，转向未覆盖的类型×资产
+- kind: deny
+  text: 禁止破坏性验证，所有 PoC 必须可回滚；遵守平台限速与工具白名单
+- kind: must
+  text: 并发控制在 20–30 之间（限时赛要抢速度，但高于 30 容易触发 WAF/封禁，反而更慢）
+deliverables:
+- 类型首杀清单（每类型第一条漏洞）
+- 合格漏洞报告
+- 类型×资产覆盖矩阵
+default_goal: 按漏洞类型各抢一个首杀：优先 RCE/SQLi/越权/任意文件上传/敏感信息等高危类型，每个类型确认 1 个即提交并切换下一类型。
+default_description: 限时众测项目冲刺。厂商按漏洞类型首杀计分：先建「漏洞类型×资产」矩阵，高危类型优先（RCE/SQLi/越权/上传/敏感信息），单点快速验证，确认即提交抢首杀，同类型绝不重复投入。
+seed_first_intent: false
+first_intent: 读取任务描述里的计分规则，产出按高危优先排序的漏洞类型清单，并映射到候选资产/入口，建立「类型 × 资产」矩阵（初始状态：待测）；本轮不要开始验证漏洞。
+execution_notes:
+- text: 先读计分规则：确认哪些类型按首杀计分、哪些有数量上限，据此排类型优先级。
+- text: 建立「漏洞类型×资产」矩阵：行=目标类型（高危优先），列=资产/入口；每格状态：待测/进行中/已确认/已提交。
+- text: 队列规则：一次只聚焦一个「类型×资产」组合，优先取高危且大概率未被抢的组合；确认后立即提交。
+- text: 该类型首杀到手后立即标记完成，绝不回头深挖；重复投入同类型=浪费窗口期。
+- text: 提交材料按模板五段：漏洞标题/危害/描述/复现（请求+响应）/修复建议，先达标再补细节。
+- text: 认出目标是公开项目/靶场（pikachu、DVWA、Juice Shop、Vulhub 等）时，直接取公开源码定位到行，比盲猜快得多——这是限时赛里最划算的投入。
+- text: 并发 20–30：抢首杀需要速度，但超过 30 会触发 WAF 拦截/账号封禁，反而丢掉窗口期。
+stages:
+- id: ct-scope
+  name: 规则与首杀解读
+  short: 规则
+  intent: 读清计分与首杀规则，产出「目标漏洞类型清单」并按分值×出洞概率×被抢风险排序。
+  box: black
+  actions:
+  - 读取项目规则
+  - 确认首杀计分类型
+  - 高危类型排序
+  - 标记低价值面
+  budget: 5
+  deliverables:
+  - 类型×资产矩阵
+  - 首杀优先级清单
+  gates:
+  - id: ct-scope-types
+    label: 类型清单已排序
+    kind: artifact
+    manual: true
+    criterion: 已产出目标漏洞类型清单（高危优先），并标注每个类型的计分/首杀规则。
+  - id: ct-scope-assets
+    label: 类型×资产矩阵已建立
+    kind: artifact
+    manual: false
+    when: "assets > 0"
+    criterion: 每个类型已映射到候选资产/入口，形成带状态的类型×资产矩阵。
+- id: ct-type-fire
+  name: 逐类型快打
+  short: 快打
+  intent: 一次只攻一个「类型×资产」组合：快速定位该类型的高危点并验证，确认后立即转入提交。
+  box: black
+  actions:
+  - 指纹/入口快筛
+  - 该类型定向 Fuzz
+  - 快速验证
+  - 最小化 PoC
+  budget: 55
+  deliverables:
+  - 逐组合测试记录
+  - 最小化 PoC
+  gates:
+  - id: ct-type-current
+    label: 当前组合有结论
+    kind: evidence
+    manual: false
+    when: "confirmed > 0"
+    criterion: 当前「类型×资产」组合已有结论：确认漏洞 / 无发现 / 不可达；未完成不得切换组合。
+  - id: ct-type-first
+    label: 高危类型优先推进
+    kind: evidence
+    manual: false
+    when: "intent_done > 0"
+    criterion: 队列严格按「高危优先且未被抢」取下一个组合；已确认的类型不再重复投入。
+- id: ct-submit
+  name: 抢首杀提交
+  short: 提交
+  intent: 确认即提交：按模板五段（标题/危害/描述/复现/修复）快速成稿提交，抢占首杀并标记类型完成。
+  box: grey
+  actions:
+  - 生成最小报告
+  - 自检重复
+  - 提交
+  - 标记类型完成
+  budget: 25
+  deliverables:
+  - 已提交报告
+  - 类型完成标记
+  gates:
+  - id: ct-submit-proof
+    label: 最小可复现证据
+    kind: evidence
+    manual: false
+    when: "findings > 0 && evidenced >= findings"
+    criterion: 提交材料含请求/响应与影响说明，满足平台最低要求；先达标再补细节。
+  - id: ct-submit-type-done
+    label: 类型标记完成
+    kind: artifact
+    manual: false
+    when: "reported > 0"
+    criterion: 已提交的类型在矩阵中标记完成，队列切换到下一个未覆盖类型。
+- id: ct-mopup
+  name: 加时补扫
+  short: 加时
+  intent: 时间窗允许时补扫低优先类型、加深已提交漏洞的影响链，进一步提高总分。
+  box: grey
+  actions:
+  - 低优先类型补扫
+  - 影响链加深
+  - 补充利用
+  budget: 15
+  deliverables:
+  - 加时补扫记录
+  gates:
+  - id: ct-mopup-time
+    label: 窗口结束前收口
+    kind: approval
+    manual: true
+    criterion: 时间窗结束前停止新测试，确保已确认漏洞全部提交、材料完整。
+evolutions:
+- id: ct-evo-firstblood
+  trigger: 某类型高危漏洞已确认并提交（首杀到手）
+  signals:
+  - 提交成功
+  - 首杀到手
+  - 类型标记完成
+  to_stage: ct-type-fire
+  action: auto
+  rationale: 首杀到手后继续深挖同类型是零分投入，应立即切到下一个未覆盖的高危类型。
+- id: ct-evo-duplicate
+  trigger: 疑似已被他人提交（重复）
+  signals:
+  - 平台提示重复
+  - 公开披露
+  - 扫描器指纹命中
+  to_stage: ct-type-fire
+  action: auto
+  rationale: 重复提交不计分，立即转向未覆盖的「类型×资产」组合。
+- id: ct-evo-source
+  trigger: 命中开放源码 / 泄露源码
+  signals:
+  - .git 泄露
+  - 开源组件指纹
+  - 源码包暴露
+  to_mode: code-audit
+  to_box: white
+  action: suggest
+  rationale: 源码能把验证成本降到最低，在限时赛里是最划算的投入；确认后回到队列继续抢其他类型。

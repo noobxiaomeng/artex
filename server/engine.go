@@ -1,0 +1,1748 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/engagement"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/taskprofile"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE
+// 23503) — e.g. an activity insert whose exploration_id has no parent row.
+func isFKViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+// dropReason classifies why an activity write was dropped, so the log can be
+// grouped/analysed by cause rather than by raw error text.
+func dropReason(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23503":
+			return "fk_violation(23503,父exploration不存在)"
+		case "23505":
+			return "unique_violation(23505)"
+		default:
+			return "pg_error(" + pgErr.Code + ")"
+		}
+	}
+	return "write_error"
+}
+
+// bumpDrop increments and returns the running count of dropped (unpersistable)
+// activity records for a task. Concurrent planner + worker emits race here, so the
+// counter is an atomic behind sync.Map. The count in the log shows loss scale at a
+// glance instead of forcing a grep-and-count.
+func (e *Engine) bumpDrop(taskID string) int64 {
+	v, _ := e.dropCnt.LoadOrStore(taskID, new(int64))
+	return atomic.AddInt64(v.(*int64), 1)
+}
+
+// preview collapses newlines and trims s to a short rune-safe snippet for one-line
+// log output (avoids dumping a multi-KB summary/detail into the log).
+func preview(s string, n int) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return string(r)
+}
+
+// model_error（provider/API 故障：LLM 层瞬时重试耗尽，或流已开始后中途断流）
+// 收场的 work 不是「试过没做完」也不是真失败，而是外部抖动。默认把它当永久
+// blocked 会白丢一条意图，所以这里对该终态额外重跑几次，每次之间退避一下，给
+// provider 恢复的时间；重试期间若被暂停/终止/取消则立即让位给对应分支处理。
+const (
+	modelErrorRetries      = 2               // model_error 收场后额外重试的次数
+	modelErrorRetryBackoff = 3 * time.Second // 每次重试前的退避
+	workControlWaitTimeout = 30 * time.Second
+	// 任务级熔断：连续 N 个意图因模型侧原因 blocked → 任务冷却一段时间再领新
+	// 意图，防止 worker 立刻 claim 下一条把 frontier 连环排干（每条都注定
+	// blocked，白烧配额）。quota 类 blocked 有既有自动重开链，不计入。
+	taskFuseThreshold = 3
+	taskFuseCooldown  = 5 * time.Minute
+)
+
+var errWorkControlConflict = errors.New("work control conflict")
+
+// retryableWorkerModelError excludes errors already handled by the task router.
+// In particular, a quota error after partial streaming advances the task cursor
+// for the next LLM call but must not replay this whole intent on the backup.
+func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
+	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err)
+}
+
+// Engine drives the event-driven exploration loop with real LLM agents
+// (docs §4.3/§4.4): on asset/exploration-graph change (debounced) it wakes the
+// planner, which reads the route, queries assets, judges goals and emits intents;
+// N concurrent work agents claim intents and execute them. There is no
+// simulation mode — an LLM provider is required. The planner/worker can be
+// (re)installed at runtime (LLM configured from the UI); the loops always run
+// but idle until an LLM is set.
+type Engine struct {
+	m        *Manager
+	debounce time.Duration
+
+	bc *Broadcaster // live activity pub/sub (SSE)
+
+	started    sync.Map // taskID -> bool, so Run is idempotent per task
+	lastAct    sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
+	plannerSig sync.Map // taskID -> string, 图谱签名（idle 心跳瘦身比对用）
+	llmCalls   sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
+	paused     sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
+	deleting   sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
+	// 规划者连续空轮数（连续没有状态变化的规划轮），见 engine_idle.go。
+	plannerEmpty sync.Map // taskID -> *int64
+	// 上一次因模型调用失败盖空转计时起点的时刻（节流用），见 engine_idle.go。
+	idleFailStamps sync.Map // taskID -> int64 unix
+
+	// 覆盖缺口提醒的节流记录（taskID → *coverageNudgeState），见 coverage_nudge.go。
+	coverageNudges sync.Map
+	// 漏洞情报提醒的节流记录（taskID → 上一次唤醒规划者的时刻），见 vulnintel_hints.go。
+	vulnIntelHints sync.Map
+	// 任务级预算账本（花销与限额），见 engine_budget.go。
+	budgets sync.Map // taskID -> *taskBudget
+	// 任务级熔断（#4）：连续 blocked 计数与冷却截止。fuseUntil 命中时 workerLoop
+	// 不领新意图；planner 不受影响（仍可观察/收尾）。
+	blockedStreak sync.Map // taskID -> int, consecutive model-side blocked intents
+	fuseUntil     sync.Map // taskID -> time.Time, fuse cooldown deadline (zero = none)
+	dropCnt       sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
+
+	// deleteMu makes installing the delete barrier atomic with registering a new
+	// task operation. Once BeginDelete returns, every admitted writer is reflected
+	// in inflight and every later writer is rejected.
+	deleteMu sync.RWMutex
+
+	// Every long-lived task goroutine (planner, workers and deadline coordinator)
+	// runs under one task-scoped context. Successful deletion cancels that context,
+	// waits for all goroutines, then releases every task-level Engine reference.
+	runtimeMu sync.Mutex
+	runtimes  map[string]*taskRuntime
+
+	// per-task execution context: each planner.Plan / worker.Execute runs under it,
+	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
+	// on resume since cancelling is one-shot. Every cancellation carries a named
+	// cause so the activity trace can identify the initiating control path.
+	execMu     sync.Mutex
+	execCancel map[string]context.CancelCauseFunc
+	execCtx    map[string]context.Context
+
+	// Per-work control lets the planner kill a worker and lets the UI pause/cancel
+	// one intent without pausing the whole task. The done channel closes only after
+	// runWorkerStep has stopped writing and committed its final state.
+	workMu sync.Mutex
+	work   map[int64]*workExecution
+
+	// steerBox queues planner course-corrections for a running work (keyed by intent
+	// id). The worker's PreToolUse hook drains it before its next tool call and hands
+	// the message to the model (blocking that call) so it re-plans — no kill needed.
+	steerMu  sync.Mutex
+	steerBox map[int64][]string
+
+	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+
+	// 任务级超时(见 docs/任务级超时与收尾设计.md):
+	settling     sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
+	deadline     sync.Map // taskID -> int64 unix, 绝对截止时刻(首次运行时盖章;0/缺省=不限)
+	stamped      sync.Map // taskID -> bool, first_run_at 是否已盖章(本进程内只盖一次)
+	inflight     sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
+	coordStarted sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
+
+	// resolve returns a task's dedicated planner/worker (wired by the server as the
+	// authoritative task-router). nil,nil means this task is deliberately unavailable
+	// (for example an exhausted failover chain) — there is no global-pair fallback.
+	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
+	resolveAuthoritative bool
+	workerResolve        func(t *Task, slot WorkerSlot) (*agent.Worker, error)
+	slotState            sync.Map // task/slot -> slotAvailability
+	slotPlans            sync.Map // task -> map[slot name]WorkerSlot; immutable for a run
+	// readiness reports whether a global LLM provider is configured — the signal behind
+	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
+	readiness    func() bool
+	proxyFailure func(taskID string, err error)
+
+	// profileBlocked 标记「因档位快照读不到被拒绝启动」的任务：admission 的恢复路径
+	// 据此不再 Resume 撤掉暂停屏障（见 parkProfileStartBlocked / startAdmittedTask）。
+	profileBlocked sync.Map // taskID -> bool
+	// runProfiles 是「本次运行的 Runtime」：Engine.Run / runDetachedIntent 每次真正启动时装一份，
+	// 可能是带换档告知的拷贝（缓存对象 lastProfileRuntime 一个字节都不改）。withCachedProfileRuntime
+	// 的三级优先级用它把告知交给 planner/worker；换档钩子（applyProfileRuntimeSwitch）在重建
+	// 成功时把它覆盖成新档、失败时随任务暂停一起失效。
+	runProfiles sync.Map // taskID -> *taskprofile.Runtime
+}
+
+func (e *Engine) SetProxyFailureHandler(fn func(string, error)) { e.proxyFailure = fn }
+
+type slotAvailability struct {
+	available bool
+	lastEmit  time.Time
+}
+
+type taskRuntime struct {
+	// ctxMu 保护 ctx：注册时可能给已存在的运行时补挂档位 Runtime（见
+	// registerTaskRoutines），而 runTaskRoutine 会并发读取它。
+	ctxMu  sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// context 返回当前 loop ctx 的快照。任务运行时可能被补挂过档位 Runtime，调用方每次
+// 取最新值而不是在注册时冻结一份。
+func (rt *taskRuntime) context() context.Context {
+	rt.ctxMu.RLock()
+	defer rt.ctxMu.RUnlock()
+	return rt.ctx
+}
+
+func (rt *taskRuntime) setContext(ctx context.Context) {
+	rt.ctxMu.Lock()
+	rt.ctx = ctx
+	rt.ctxMu.Unlock()
+}
+
+type workExecution struct {
+	cancel context.CancelCauseFunc
+	done   chan error
+	action string // user action: pause | cancel
+}
+
+// nextPlannerRound returns the next planner round number for a task (1-based).
+func (e *Engine) nextPlannerRound(taskID string) int {
+	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
+	n := v.(int) + 1
+	e.plannerRound.Store(taskID, n)
+	return n
+}
+
+// Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
+// for it (a long worker.Execute would otherwise keep going until it finishes).
+func (e *Engine) Pause(taskID string, cause error) {
+	e.paused.Store(taskID, true)
+	e.cancelExec(taskID, cause)
+}
+
+// BeginDelete installs an execution barrier before task data/files are removed.
+// The temporary pause is not a user pause. The server serializes this transition
+// with lifecycle admission and tells AbortDelete whether the persisted task is
+// paused/queued if cleanup fails.
+func (e *Engine) BeginDelete(taskID string) bool {
+	e.deleteMu.Lock()
+	if _, loaded := e.deleting.LoadOrStore(taskID, true); loaded {
+		e.deleteMu.Unlock()
+		return false
+	}
+	e.paused.Store(taskID, true)
+	e.deleteMu.Unlock()
+	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	return true
+}
+
+func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
+	e.deleteMu.Lock()
+	if !e.IsDeleting(taskID) {
+		e.deleteMu.Unlock()
+		return
+	}
+	e.deleting.Delete(taskID)
+	if !keepPaused {
+		e.paused.Delete(taskID)
+	}
+	e.deleteMu.Unlock()
+	if !keepPaused && e.m != nil {
+		if t, ok := e.m.Task(taskID); ok {
+			t.Notify()
+		}
+	}
+}
+
+func (e *Engine) IsDeleting(taskID string) bool {
+	_, ok := e.deleting.Load(taskID)
+	return ok
+}
+
+// registerTaskRoutines reserves count goroutines in the task runtime. Callers
+// hold deleteMu for reading so StopTask cannot race WaitGroup.Add with Wait.
+//
+// parent 上挂的档位 Runtime 必须传到 loop ctx：任务运行时可能先于 Engine.Run 被建出来
+// （超时协调器 server/engine_timeout.go、归档恢复 server/task_archives.go），那时它的
+// ctx 上还没有 Runtime。只靠进程级缓存 lastProfileRuntime 兜底是不成立的——缓存可能
+// 恰好已被 StopTask 清掉、也可能不比启动判定更早写好。这里在 runtimeMu 保护下给已存在
+// 的运行时补挂一份派生 ctx（父是原 ctx，取消语义不变）。
+func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, count int) *taskRuntime {
+	e.runtimeMu.Lock()
+	defer e.runtimeMu.Unlock()
+	rt := e.runtimes[taskID]
+	if rt == nil {
+		ctx, cancel := context.WithCancel(parent)
+		rt = &taskRuntime{ctx: ctx, cancel: cancel}
+		e.runtimes[taskID] = rt
+	} else if pr := taskprofile.RuntimeFrom(parent); pr != nil && taskprofile.RuntimeFrom(rt.context()) == nil {
+		rt.setContext(taskprofile.WithRuntime(rt.context(), pr))
+	}
+	rt.wg.Add(count)
+	return rt
+}
+
+func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
+	go func() {
+		defer rt.wg.Done()
+		fn(rt.context())
+	}()
+}
+
+// StopTask permanently stops every long-lived goroutine and removes all Engine
+// state for a successfully deleted task. The delete barrier remains installed
+// until cleanup finishes, so no new task operation can race the teardown.
+func (e *Engine) StopTask(taskID string) {
+	e.deleteMu.Lock()
+	e.deleting.Store(taskID, true)
+	e.deleteMu.Unlock()
+
+	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.runtimeMu.Lock()
+	rt := e.runtimes[taskID]
+	if rt != nil {
+		rt.cancel()
+	}
+	e.runtimeMu.Unlock()
+	if rt != nil {
+		rt.wg.Wait()
+	}
+
+	e.execMu.Lock()
+	if cancel := e.execCancel[taskID]; cancel != nil {
+		cancel(agent.AbortTaskDeleted)
+	}
+	delete(e.execCancel, taskID)
+	delete(e.execCtx, taskID)
+	e.execMu.Unlock()
+
+	e.runtimeMu.Lock()
+	if e.runtimes[taskID] == rt {
+		delete(e.runtimes, taskID)
+	}
+	e.runtimeMu.Unlock()
+
+	e.started.Delete(taskID)
+	e.lastAct.Delete(taskID)
+	// 档位快照缓存在这里清：任务已删除，再留着会让后续复用同一 id 的读取拿到陈旧 Runtime。
+	lastProfileRuntime.Delete(taskID)
+	// 「本次运行的 Runtime」一并清（可能带换档告知）。
+	e.runProfiles.Delete(taskID)
+	e.profileBlocked.Delete(taskID)
+	e.llmCalls.Delete(taskID)
+	e.paused.Delete(taskID)
+	e.dropCnt.Delete(taskID)
+	e.plannerRound.Delete(taskID)
+	e.plannerEmpty.Delete(taskID)
+	e.idleFailStamps.Delete(taskID)
+	e.coverageNudges.Delete(taskID)
+	e.vulnIntelHints.Delete(taskID)
+	e.budgets.Delete(taskID)
+	e.settling.Delete(taskID)
+	e.deadline.Delete(taskID)
+	e.stamped.Delete(taskID)
+	e.inflight.Delete(taskID)
+	e.coordStarted.Delete(taskID)
+	e.slotPlans.Delete(taskID)
+	e.slotState.Range(func(key, _ any) bool {
+		keyText, ok := key.(string)
+		if ok && strings.HasPrefix(keyText, taskID+"/") {
+			e.slotState.Delete(key)
+		}
+		return true
+	})
+	e.deleteMu.Lock()
+	e.deleting.Delete(taskID)
+	e.deleteMu.Unlock()
+}
+
+// cancelExec cancels a task's current per-task exec context (any in-flight
+// planner.Plan / worker.Execute), if present. Shared by Pause and the settle
+// sequence's hard-drain backstop.
+func (e *Engine) cancelExec(taskID string, cause error) {
+	e.execMu.Lock()
+	if cancel := e.execCancel[taskID]; cancel != nil {
+		cancel(cause)
+	}
+	e.execMu.Unlock()
+}
+
+// Resume un-pauses a task and nudges a fresh planning round. The next exec under
+// it gets a fresh (uncancelled) context.
+func (e *Engine) Resume(t *Task) {
+	// BeginDelete owns the pause barrier once deletion starts. A concurrent
+	// resume must never clear it and let a planner/worker re-enter while cleanup
+	// is waiting for task operations to drain.
+	if t == nil {
+		return
+	}
+	e.deleteMu.RLock()
+	defer e.deleteMu.RUnlock()
+	if e.IsDeleting(t.ID) {
+		return
+	}
+	e.paused.Delete(t.ID)
+	// 用户点「继续」= 明确要求重新启动：清掉「被档位判点拒绝」的标记，恢复路径照常
+	// Resume。快照仍然坏着时，紧接着的 Run 会再次拒绝并重新标记。
+	e.profileBlocked.Delete(t.ID)
+	e.clearPlannerEmpty(t.ID) // 续跑是人的动作：之前攒下的连续空轮不带进新一轮
+	e.resetIdleClock(t.ID)    // 暂停了多久都不该算空转：计时从头来
+	t.Notify()
+}
+
+// execContextFor returns a live per-task context derived from parent, recreating
+// it if a prior pause cancelled it.
+func (e *Engine) execContextFor(parent context.Context, taskID string) context.Context {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+	if e.IsPaused(taskID) {
+		// never hand out a live context while paused (guards the claim→Execute race)
+		c, cancel := context.WithCancelCause(parent)
+		cancel(agent.AbortPausedRaceGuard)
+		return e.withCachedProfileRuntime(c, taskID)
+	}
+	if c := e.execCtx[taskID]; c != nil && c.Err() == nil {
+		return e.withCachedProfileRuntime(c, taskID)
+	}
+	c, cancel := context.WithCancelCause(parent)
+	e.execCtx[taskID] = c
+	e.execCancel[taskID] = cancel
+	return e.withCachedProfileRuntime(c, taskID)
+}
+
+// IsPaused reports whether a task is user-paused.
+func (e *Engine) IsPaused(taskID string) bool {
+	v, ok := e.paused.Load(taskID)
+	return ok && v.(bool)
+}
+
+// Started reports whether the engine loops are running for a task.
+func (e *Engine) Started(taskID string) bool {
+	_, ok := e.started.Load(taskID)
+	return ok
+}
+
+// LastActivity returns the unix time of the last planner/worker activity for a
+// task (0 if none yet).
+func (e *Engine) LastActivity(taskID string) int64 {
+	if v, ok := e.lastAct.Load(taskID); ok {
+		return v.(int64)
+	}
+	return 0
+}
+
+// BeginLLMCall/EndLLMCall track actual provider calls separately from the
+// scheduler's task-operation counter. A task can have live loops while all of
+// them are waiting for a trigger; that state must remain idle in the UI.
+func (e *Engine) BeginLLMCall(taskID string) {
+	v, _ := e.llmCalls.LoadOrStore(taskID, new(int64))
+	atomic.AddInt64(v.(*int64), 1)
+}
+
+func (e *Engine) EndLLMCall(taskID string) {
+	if v, ok := e.llmCalls.Load(taskID); ok {
+		p := v.(*int64)
+		if atomic.AddInt64(p, -1) <= 0 {
+			atomic.StoreInt64(p, 0)
+		}
+	}
+}
+
+func (e *Engine) ActiveLLMCalls(taskID string) int64 {
+	if v, ok := e.llmCalls.Load(taskID); ok {
+		return atomic.LoadInt64(v.(*int64))
+	}
+	return 0
+}
+
+func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
+
+func NewEngine(m *Manager) *Engine {
+	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
+		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
+		runtimes: map[string]*taskRuntime{}}
+}
+
+// registerWork records the cancel for the work currently running intentID.
+func (e *Engine) registerWork(intentID int64, cancel context.CancelCauseFunc) {
+	e.workMu.Lock()
+	e.work[intentID] = &workExecution{cancel: cancel, done: make(chan error, 1)}
+	e.workMu.Unlock()
+}
+
+// detachWork removes the live control handle once Execute has returned. complete
+// must be called after the final intent state write so a waiting cancel handler can
+// safely delete the worker's blackboard output without racing a late write.
+func (e *Engine) detachWork(intentID int64) (action string, complete func(error)) {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run != nil {
+		delete(e.work, intentID)
+		action = run.action
+		run.cancel(agent.AbortWorkFinished) // release resources (no-op if already cancelled)
+	}
+	e.workMu.Unlock()
+	e.steerMu.Lock()
+	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
+	e.steerMu.Unlock()
+	if run == nil {
+		return action, func(error) {}
+	}
+	return action, func(err error) { run.done <- err }
+}
+
+// ControlWork requests a user-visible pause or cancellation and waits until the
+// worker has fully stopped writing. Cancellation cleanup is performed by the API
+// handler after this returns; pause state is committed by runWorkerStep itself.
+func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string) error {
+	if action != "pause" && action != "cancel" {
+		return fmt.Errorf("unsupported work action %q", action)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run == nil {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: 意图 %d 当前没有运行中的 work（可能已结束或未被领取）", errWorkControlConflict, intentID)
+	}
+	if run.action != "" {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: 意图 %d 正在执行 %s 操作", errWorkControlConflict, intentID, run.action)
+	}
+	run.action = action
+	done := run.done
+	cause := error(agent.AbortWorkPausedByUser)
+	if action == "cancel" {
+		cause = agent.AbortWorkCancelledByUser
+	}
+	run.cancel(cause)
+	e.workMu.Unlock()
+
+	timer := time.NewTimer(workControlWaitTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		e.releaseWorkControl(intentID, run, action)
+		return fmt.Errorf("等待意图 %d %s 收尾: %w", intentID, action, ctx.Err())
+	case <-timer.C:
+		e.releaseWorkControl(intentID, run, action)
+		return fmt.Errorf("等待意图 %d %s 收尾: %w", intentID, action, context.DeadlineExceeded)
+	}
+}
+
+// releaseWorkControl drops only this caller's reservation after its wait is
+// cancelled. The work context stays cancelled; runWorkerStep recognizes the
+// named cancellation cause and settles the intent into the recoverable paused
+// state even if the HTTP caller has gone away.
+func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action string) {
+	e.workMu.Lock()
+	if current := e.work[intentID]; current == run && current.action == action {
+		current.action = ""
+	}
+	e.workMu.Unlock()
+}
+
+func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
+	changed, err := store.CompareAndSetIntentState(intentID, expected, state)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态", db.ErrIntentStateConflict, intentID, expected)
+	}
+	return nil
+}
+
+// SteerWork queues a mid-run course-correction for the work running intentID (the
+// planner's steer_work tool). The worker delivers it before its next tool call and
+// re-plans — no kill. Errors if no work is currently running that intent.
+func (e *Engine) SteerWork(intentID int64, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return fmt.Errorf("纠偏消息不能为空")
+	}
+	e.workMu.Lock()
+	running := e.work[intentID] != nil
+	e.workMu.Unlock()
+	if !running {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+	}
+	e.steerMu.Lock()
+	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
+	e.steerMu.Unlock()
+	return nil
+}
+
+// drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
+func (e *Engine) drainSteer(intentID int64) (string, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.steerBox[intentID]
+	if len(q) == 0 {
+		return "", false
+	}
+	msg := q[0]
+	if len(q) == 1 {
+		delete(e.steerBox, intentID)
+	} else {
+		e.steerBox[intentID] = q[1:]
+	}
+	return msg, true
+}
+
+// steerHooks wraps the guard's hook runner so the planner can steer a running work:
+// before each tool call it drains a queued course-correction (if any) and blocks the
+// call, handing the message back to the model — which re-plans its next step instead
+// of running the tool. No queued message → the guard behaves exactly as before.
+// 它同时负责「空转回合」的续跑，见 Stop。
+type steerHooks struct {
+	inner harness.HookRunner
+	drain func() (string, bool)
+	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
+	// steerHooks 的值拷贝，计数必须共享同一份。
+	nudges *atomic.Int64
+	// limit 是空转续跑的次数上限，由 Engine.emptyTurnNudgeLimit() 从「空响应重试
+	// 次数」解析而来。<=0 = 不介入(用户显式关掉了这层)。
+	limit int
+	// label 形如 "worker-1 · #42"，只用于日志。
+	label string
+}
+
+// 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
+// 内置默认(norma/llm/openai.go 的 emptyResponseRetries)保持一致——两层共用同一个
+// 旋钮，不配置时的行为也该对齐。解析见 Engine.emptyTurnNudgeLimit。
+//
+// 注意这个数是「一条意图的总量」，不是「连续几次」:harness 自身的 stopHookActive
+// 已经限死了连续空转只推一次——推完那一轮若还是空转，Stop 钩子不会再被调到，run 直接
+// 收场;只有真正发生过一次工具回合，配额才刷新(norma/harness/query.go:534)。所以这个
+// 闸挡的是「工具 → 空转 → 推 → 工具 → 空转」这种病态循环，别让它把意图预算耗光。
+const defaultEmptyTurnNudges = 2
+
+// emptyTurnNudge 是空转回合注入的续跑指令。
+//
+// 这种回合在 harness 眼里是一次自然结束(stop_reason=end_turn 且无 tool_use)，五层
+// LLM 重试一层都不适用——它不是错误，是模型「想完了但没动手」。SDK 的空响应重试也
+// 够不着:它以「有没有 yield 过事件」判空，而思考增量本身就是事件(norma/llm/openai.go
+// 的 SEThinkingDelta)，所以 thinking-only 不算空。何况那层是原样重发整个 prompt，
+// 对这种由上下文形状决定的空转，重发只会让模型再想一遍。这里换成追加一条指令，让它
+// 带着已经产出的思考继续，输入变了才有理由给出不同的行为。
+const emptyTurnNudge = "【空转提醒】你上一轮只输出了思考过程，既没有给出正文回复，也没有调用任何工具，" +
+	"这一轮等于没有产出。请直接执行你刚才想好的下一步：要么调用工具，要么给出结论文字。不要重复思考。"
+
+// isThinkingOnlyTurn reports whether the latest assistant turn produced neither
+// text nor a tool call — i.e. the model spent the whole round thinking.
+func isThinkingOnlyTurn(messages []llm.Message) bool {
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Role != llm.RoleAssistant {
+			continue
+		}
+		return strings.TrimSpace(m.Text()) == "" && len(m.ToolUses()) == 0
+	}
+	return false
+}
+
+func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if msg, ok := h.drain(); ok {
+		return true, "【规划者实时纠偏】" + msg +
+			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+	}
+	if h.inner != nil {
+		return h.inner.PreToolUse(ctx, name, input)
+	}
+	return false, "", nil
+}
+
+func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.inner != nil {
+		h.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+}
+
+// Stop 在 guard 原有语义之上补一层「空转回合」续跑:模型只输出了思考、既没给正文
+// 也没调工具时，harness 会把它当成自然结束并以空 summary 收场(query.go 的
+// ReasonCompleted + asst.Text())，一条本来还没做完的意图就这样断在半路。此时注入
+// 一条续跑指令，让模型带着已有思考接着走。
+func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	var (
+		prevent  bool
+		blocking []string
+		msg      string
+	)
+	if h.inner != nil {
+		prevent, blocking, msg = h.inner.Stop(ctx, messages)
+	}
+	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
+	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
+	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+		return prevent, blocking, msg
+	}
+	n := h.nudges.Add(1)
+	if n > int64(h.limit) {
+		log.Printf("[work %s] 空转回合(仅思考、无正文无工具)已达续跑上限 %d，放行收场", h.label, h.limit)
+		return prevent, blocking, msg
+	}
+	log.Printf("[work %s] 空转回合(仅思考、无正文无工具)，注入续跑指令 (%d/%d)", h.label, n, h.limit)
+	return false, []string{emptyTurnNudge}, ""
+}
+
+// KillWork cancels the in-flight work running intentID (planner's kill_work tool).
+// The work's agent-core session honors ctx cancellation and aborts promptly.
+func (e *Engine) KillWork(intentID int64) error {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run == nil {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+	}
+	run.cancel(agent.AbortKilledByPlanner)
+	return nil
+}
+
+// Broadcaster exposes the engine's live activity pub/sub (used by the SSE handler).
+func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
+
+// emitActivity persists one captured step AND fans it out to live subscribers,
+// from a single point so storage and the SSE stream never diverge.
+func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
+	id, err := e.appendActivity(t, r)
+	if err != nil {
+		// NO LONGER SILENT: dropping a record breaks command↔result pairing in the
+		// trace — a tool_use whose tool_result was lost shows as "执行中" forever, and
+		// a lost 'result'/'round' record leaves the session with no summary ("无总结").
+		// Everything needed to分析根因 goes into ONE error-level line: reason class,
+		// summary preview, running drop count for this task, and — on the FK case — a
+		// live probe of WHY the parent exploration is unreachable.
+		n := e.bumpDrop(t.ID)
+		diag := ""
+		// On the FK-parent failure (23503) probe the live DB so the log records WHY the
+		// exploration is unreachable (row gone / wrong expID) instead of just that it is.
+		if isFKViolation(err) {
+			storeID := t.Store.ID()
+			if exists, refs, maxID, dErr := e.m.pg.ExplorationDiag(storeID); dErr != nil {
+				diag = fmt.Sprintf(" | FK诊断查询失败(store.expID=%d task.ExpID=%d): %v", storeID, t.ExpID, dErr)
+			} else {
+				diag = fmt.Sprintf(" | FK诊断: store.expID=%d task.ExpID=%d exploration存在=%v 引用它的task数=%d MAX(exploration.id)=%d",
+					storeID, t.ExpID, exists, refs, maxID)
+			}
+		}
+		log.Printf("[activity] task %s 丢弃活动记录(该任务累计第 %d 条) worker=%s kind=%s tool=%s tuid=%s reason=%s summary=%q: %v%s",
+			t.ID, n, r.Worker, r.Kind, r.Tool, r.ToolUseID, dropReason(err), preview(r.Summary, 80), err, diag)
+		e.touch(t.ID)
+		return r
+	}
+	r.ID = id
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = time.Now()
+	}
+	e.bc.Publish(t.ID, r)
+	e.touch(t.ID)
+	return r
+}
+
+// appendActivity persists one activity row, retrying briefly on write failure.
+// Concurrent planner + worker inserts into the same exploration's activity log
+// occasionally fail; a couple of quick retries recover most. Crucially, every
+// failure is now LOGGED (it used to be swallowed by an `if err == nil`), so the
+// underlying DB error is finally visible for diagnosis.
+func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
+	var id int64
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if id, err = t.Store.AppendActivity(r); err == nil {
+			if attempt > 1 {
+				log.Printf("[activity] task %s 写入第 %d 次重试成功 (worker=%s kind=%s tool=%s)",
+					t.ID, attempt, r.Worker, r.Kind, r.Tool)
+			}
+			return id, nil
+		}
+		log.Printf("[activity] task %s 写入失败 (第 %d/3 次, worker=%s kind=%s tool=%s expID=%d): %v",
+			t.ID, attempt, r.Worker, r.Kind, r.Tool, t.Store.ID(), err)
+		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
+	}
+	return 0, err
+}
+
+// SetReadiness wires the global "an LLM provider is configured" predicate (read by
+// Ready() / the llm_configured indicator). Called once at startup.
+func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
+
+// SetAgentResolver installs a per-task planner/worker resolver (wired by the server).
+// Called once at startup before any task loop runs, so no lock is needed on reads.
+func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
+	e.resolve = fn
+	e.resolveAuthoritative = false
+}
+
+// SetAuthoritativeAgentResolver installs a resolver whose nil result must not
+// fall through to the global provider. Task-level failover chains use this so a
+// fully exhausted chain cannot silently bypass its configured boundary.
+func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
+	e.resolve = fn
+	e.resolveAuthoritative = true
+}
+
+func (e *Engine) SetWorkerResolver(fn func(t *Task, slot WorkerSlot) (*agent.Worker, error)) {
+	e.workerResolve = fn
+}
+
+func (e *Engine) reportSlotAvailability(t *Task, slot WorkerSlot, err error) {
+	key := t.ID + "/" + slot.Name
+	now := time.Now()
+	value, loaded := e.slotState.LoadOrStore(key, slotAvailability{available: err == nil, lastEmit: now})
+	state := value.(slotAvailability)
+	if err == nil {
+		if loaded && !state.available {
+			e.slotState.Store(key, slotAvailability{available: true, lastEmit: now})
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: fmt.Sprintf("%s 绑定的 LLM 配置 #%d 已恢复，可以继续领取任务", slot.Name, slot.ProfileID)})
+		}
+		return
+	}
+	if loaded && state.available {
+		state.available = false
+		state.lastEmit = now
+		e.slotState.Store(key, state)
+	} else if loaded && now.Sub(state.lastEmit) < 5*time.Minute {
+		return
+	} else {
+		state = slotAvailability{available: false, lastEmit: now}
+		e.slotState.Store(key, state)
+	}
+	summary := fmt.Sprintf("%s 绑定的 LLM 配置 #%d 不可用（已删除或配置无效），该会话暂停领取任务，不会回退到默认模型", slot.Name, slot.ProfileID)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary, Detail: err.Error()})
+	log.Printf("[worker %s] task %s pinned profile #%d unavailable: %v", slot.Name, t.ID, slot.ProfileID, err)
+}
+
+// snapshotFor returns the planner/worker a task should run on, from the task-router
+// resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
+// failover chain); there is no global-pair fallback.
+func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
+	if e.resolve != nil {
+		p, w := e.resolve(t)
+		if (p != nil && w != nil) || e.resolveAuthoritative {
+			return p, w
+		}
+	}
+	return nil, nil
+}
+
+// Ready reports whether a global LLM provider is configured (via the readiness
+// predicate wired at startup).
+func (e *Engine) Ready() bool {
+	return e.readiness != nil && e.readiness()
+}
+
+// ReadyFor reports whether a specific task can resolve a planner/worker pair.
+// An explicit task profile chain can be runnable even when no global default
+// provider is configured, so task status must not rely on Ready alone.
+func (e *Engine) ReadyFor(t *Task) bool {
+	p, w := e.snapshotFor(t)
+	return p != nil && w != nil
+}
+
+// Run starts the planner loop + N worker loops for a task. The loops always run
+// but no-op until an LLM is configured (so a task created while idle picks up
+// automatically once LLM is set from the UI).
+func (e *Engine) Run(ctx context.Context, t *Task) {
+	slots, err := workerSlotsForTask(t, e.m.WorkerPools(), e.m.Workers())
+	if err != nil {
+		log.Printf("[engine] task %s worker pool invalid, using legacy workers: %v", t.ID, err)
+		slots, _ = ExpandWorkerSlots(nil, workerCountForTask(t, e.m.Workers()))
+	}
+	// 专职 agent slot（fofa_scout）：认领 payload.agent 路由意图。装配放在下面的档位装载
+	// 之后——装不装取决于档位：红队档同时禁了 fofa-src 技能与 fofa MCP 时，这条通道整建制
+	// 失效，装配出来的 slot 注定领不到能跑的活（评审 #35）。
+	e.deleteMu.RLock()
+	if e.IsDeleting(t.ID) {
+		e.deleteMu.RUnlock()
+		return
+	}
+	// 挂了档位但快照读不到、且本进程里也没有「同一档位」的最后一次快照 → 拒绝启动
+	// （不回退通用档，设计 §10.7）。
+	//
+	// 拒绝不许静默、也不许继续占着并发槽：occupiesConcurrencySlot 判「!IsPaused &&
+	// (ReadyFor || ActiveLLMCalls>0)」，被拒任务既不 paused、ReadyFor 也为真，会永久
+	// 占一个槽却没有 loop 在跑（并发上限开启时堵死补位）。所以这里落成持久暂停
+	// （paused_by_profile_gate，与任务 13 的 startPrecheck 同一形态，UI 可见、可 resume）
+	// 并留一条活动说明原因。started 标记照旧撤回，快照修好后的下一次 Run 还能真正启动。
+	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
+		e.deleteMu.RUnlock()
+		t.Notify() // already running — just nudge a planning round
+		return
+	}
+	var startErr error
+	ctx, startErr = profileRuntimeForStart(ctx, e.profileDB(), t)
+	if startErr != nil {
+		e.deleteMu.RUnlock()
+		e.started.Delete(t.ID)
+		e.parkProfileStartBlocked(t, startErr)
+		log.Printf("[engine] task %s 拒绝启动：档位快照读不到: %v", t.ID, startErr)
+		return
+	}
+	// 档位装好后再决定 fofa_scout 全职能否装配：档位把这条通道禁掉时不装（评审 #35）。
+	slots = e.appendFofaScoutSlot(taskprofile.RuntimeFrom(ctx), slots)
+	rt := e.registerTaskRoutines(ctx, t.ID, 1+len(slots))
+	// 启动成功 → 清掉「曾被档位判点拒绝」的标记，恢复路径可以照常 Resume。
+	e.profileBlocked.Delete(t.ID)
+	plan := make(map[string]WorkerSlot, len(slots))
+	for _, slot := range slots {
+		plan[slot.Name] = slot
+	}
+	e.slotPlans.Store(t.ID, plan)
+	e.deleteMu.RUnlock()
+	// 在早退之后、registerTaskRoutines 之前（此时仍在 deleteMu.RLock 里，见上面 unlock），这里已经
+	// 在锁外：取一次换档告知、把「本次运行的 Runtime」（可能带告知）记进 runProfiles，并让后续
+	// startDeadlineCoordinator / Notify 路径看到一致的 ctx。真正到 planner/worker 的告知靠
+	// withCachedProfileRuntime 的优先级 ① 从 runProfiles 取（loop ctx 仍是 registerTaskRoutines
+	// 拿到的原始指针，这是有意的：rt.ctx 换了会丢掉 StopTask 的取消传播）。
+	ctx = e.withRunProfileNotice(ctx, t)
+	e.touch(t.ID)
+	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	for _, slot := range slots {
+		slot := slot
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, slot) })
+	}
+	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
+	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
+	// 是 open,或已被上面刚起的 worker 抢先 claim 成 running——两种都算「有活干」,一律跳过
+	// 首轮 planner,worker 直接领种子意图开跑,跑完由 NotifyDone/心跳唤醒 planner。
+	// ⚠️ 不能用 Frontier(只数 open):worker 领取(open→running)与本检查存在竞态,会误 kick。
+	// 重启自动恢复时也可能只剩 running 意图,同样应跳过。
+	if has, _ := t.Store.HasActiveIntent(); !has {
+		t.Notify() // kick the first planning round (acted on once LLM is ready)
+	}
+}
+
+// ProfileStartBlocked 报告该任务是否因为「挂了档位但快照读不到」被拒绝启动并因此进入
+// 暂停。调用方据此避免在拒绝之后又把它 Resume 回去（Resume 会撤掉暂停屏障）。
+func (e *Engine) ProfileStartBlocked(taskID string) bool {
+	v, ok := e.profileBlocked.Load(taskID)
+	return ok && v.(bool)
+}
+
+// parkProfileStartBlocked 把「挂了档位但快照读不到 → 拒绝启动」落成可恢复的暂停形态，
+// 并在任务活动里留一条用户看得懂的说明。三件事缺一不可：
+//
+//  1. Engine.Pause 装内存屏障（否则下一次 Run/worker claim 还会继续跑）；
+//  2. 持久化暂停（paused_by_profile_gate）：occupiesConcurrencySlot 判 IsPaused/lifecycle.Paused，
+//     不落库就仍然占着一个并发槽却没有 loop 在跑，并发上限开启时会把 FIFO 补位堵死；
+//     同时 UI 的 DTO 读 lifecycle.Paused，只装内存屏障会让页面显示「运行中」、resume 报
+//     「仅已暂停的任务可以继续」。
+//  3. 一条 activity，说明「未启动」与原因（设计 §10.7「这一轮不启动并报错」的可见面）。
+//
+// 顺序不能反：ApplyTaskPauseOriginReason 的 UPDATE 带 AND paused=false，先落库会 ErrNoRows。
+// 暂停原因用 agent.Causef 的 profile_start_blocked 码（与任务 13 的 startPrecheck 同码，
+// taskExecutionPaused 里已把它当暂停类，worker 退出时意图退回 open 而不是误标 blocked）。
+// profileStartBlockedText 把「因档位被拦下」的原因写成给操作者看的两段话：暂停详情与活动摘要。
+// 三类原因的下一步各不相同，不能都写成「档位快照读不到」——红队档空范围时操作者该去登记范围，
+// 而不是去修快照（2026-11-29 验收发现的误导）。
+func profileStartBlockedText(cause error) (pauseDetail, summary string) {
+	switch {
+	case errors.Is(cause, ErrTaskScopeRequired):
+		return "本任务是红队档，要求先有测试范围才启动；目前没有任何可判定的初始范围（域名、IP 或网段），这一轮不启动",
+			"未启动：红队档要求先登记测试范围。请在任务的范围里登记域名 / IP / 网段，然后点继续"
+	case errors.Is(cause, ErrTaskScopeUnreadable):
+		return fmt.Sprintf("读取任务的初始范围失败，这一轮不启动：%v", cause),
+			fmt.Sprintf("未启动：读初始范围失败（%v）。数据库恢复后点继续即可重新启动", cause)
+	}
+	return fmt.Sprintf("本任务挂了档位，但启动前的档位检查没有通过（多半是档位快照读不到），这一轮不启动：%v", cause),
+		fmt.Sprintf("未启动：档位检查没有通过（%v）。若是快照读不到，见任务页档位条的修复办法；处理后点继续即可重新启动", cause)
+}
+
+func (e *Engine) parkProfileStartBlocked(t *Task, cause error) {
+	if t == nil || cause == nil {
+		return
+	}
+	// 已经停在同一原因上（进程重启 / 用户点继续后又撞到坏快照）：不重复写库、不重复刷
+	// 同一条活动，只把内存屏障和标记补上。
+	lifecycle := t.lifecycleSnapshot()
+	alreadyParked := e.IsPaused(t.ID) && lifecycle.Paused && lifecycle.PauseReason == "paused_by_profile_gate"
+	pauseDetail, summary := profileStartBlockedText(cause)
+	e.profileBlocked.Store(t.ID, true)
+	e.Pause(t.ID, agent.Causef("profile_start_blocked", "本任务未启动", "%s", pauseDetail))
+	if alreadyParked {
+		return
+	}
+	if e.m != nil {
+		// ApplyTaskPauseOriginReason 的 UPDATE 带 AND paused=false，先落库会 ErrNoRows，
+		// 所以顺序必须是 Engine.Pause → 落库 → 活动。
+		if err := e.m.ApplyTaskPauseOriginReason(t.ID, "paused_by_profile_gate", false); err != nil {
+			log.Printf("[engine] task %s 拒绝启动后落暂停失败: %v", t.ID, err)
+		}
+	}
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
+}
+
+// workerSlotsForTask preserves an explicit task concurrency override. Tasks
+// using the global default inherit its model pools and their pinned profiles.
+func workerSlotsForTask(t *Task, pools []WorkerPool, global int) ([]WorkerSlot, error) {
+	if t != nil && t.WorkerCount > 0 {
+		return ExpandWorkerSlots(nil, workerCountForTask(t, global))
+	}
+	return ExpandWorkerSlots(pools, global)
+}
+
+func workerCountForTask(t *Task, global int) int {
+	if t != nil && t.WorkerCount > 0 {
+		// Direct database edits can bypass validation; cap those values so the
+		// engine never starts more than the supported per-task worker count.
+		if t.WorkerCount > db.MaxTaskWorkerCount {
+			return db.MaxTaskWorkerCount
+		}
+		return t.WorkerCount
+	}
+	return global
+}
+
+// plannerHeartbeatInterval 解析任务的 planner 心跳间隔。db.CreateTask 已归一
+// (低于 600 一律抬到 600);这里再兜一次底,防内存态异常值。
+func plannerHeartbeatInterval(t *Task) time.Duration {
+	sec := t.PlanHeartbeatSeconds
+	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=600(10min)
+		sec = db.MinPlanHeartbeatSeconds
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// resetPlannerTimer 安全重臂一个可能已触发的 Timer(标准 Stop→drain→Reset 模式)。
+func resetPlannerTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
+// heartbeatSkip reports whether an idle heartbeat planner round whose graph
+// signature is unchanged and which still has an active intent may take the
+// cheap-skip path. paused/deleting/terminal tasks never skip: the skip's early
+// return would also short-circuit the state handling those rounds own (goalless
+// drain, terminal progression, lost-run takeover).
+func heartbeatSkip(paused, deleting, terminal bool) bool {
+	return !paused && !deleting && !terminal
+}
+
+func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
+	interval := plannerHeartbeatInterval(t)
+	// 心跳定时器在 loop 入口臂 = 从任务 start 计时:即使是跳过首轮 planner 的 seed 任务
+	// (Run 里 frontier 非空不 kick 首轮)、这里一直阻塞,心跳也会在「任务 start + interval」
+	// 触发第一轮规划。之后每次唤醒(边沿/心跳)都重臂 = 距上次任意规划触发的时长。
+	heartbeat := time.NewTimer(interval)
+	defer heartbeat.Stop()
+
+	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)。src 仅用于日志区分触发来源。
+	runRound := func(src string) {
+		// debounce: coalesce a burst of changes into one planning round
+		timer := time.NewTimer(e.debounce)
+	drain:
+		for {
+			select {
+			case <-t.notify:
+			case <-timer.C:
+				break drain
+			}
+		}
+		planner, _ := e.snapshotFor(t)
+		if planner == nil {
+			return // idle until LLM configured
+		}
+		if e.plannerRoundSkipped(ctx, t, src) {
+			return
+		}
+		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
+		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
+		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
+		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
+		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
+			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
+			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
+				// pause/delete/超时收尾的状态转换。
+				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
+				} else if won {
+					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+				}
+			}
+			return // goalless 分支永不进入 planner.Plan
+		}
+		if !e.beginTaskOperation(t.ID) {
+			return
+		}
+		defer e.decInflight(t.ID)
+		if err := e.m.StartTaskRunSegment(t.ID); err != nil {
+			log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+		}
+		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+		e.touch(t.ID)
+		// productive：本轮规划有没有改变状态（派意图 / 判目标 / 收束 …）。只读图、看轨迹的轮不算产出。
+		productive := false
+		emit := func(r db.Activity) {
+			if r.Kind == "tool_use" && isPlannerStateChange(r.Tool) {
+				productive = true
+			}
+			if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
+				e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
+			}
+			e.emitActivity(t, r)
+		}
+		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+		if ectx.Err() != nil || e.IsDeleting(t.ID) {
+			return
+		}
+		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
+		planCtx, profileErr := taskAgentContext(ectx, e.profileDB(), t, "planner", emit)
+		if profileErr != nil {
+			// 档位装载失败：这一轮规划不启动（不回退无档位跑）。活动里留一条可读说明，
+			// 让「快照坏掉」不只体现在服务端日志里。
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: fmt.Sprintf("本轮规划未启动：档位快照读不到（%v）", profileErr)})
+			return
+		}
+		// 连续空轮升级：连续 plannerEmptyEscalateAt 轮没有状态变化，本轮输入末尾带硬指令
+		// （常态提示里已有「目标未达成就要另开或续派」，但模型仍会只读图就结束一轮）。
+		if n := e.plannerEmptyRounds(t.ID); n >= plannerEmptyEscalateAt {
+			planCtx = agent.WithPlannerEmptyStreak(planCtx, n)
+		}
+		// 任务预算的一行（还剩多少、过没过提醒线）：没设任务级预算时是空串，等于没带。
+		if b := e.taskBudgetOf(t.ID); b != nil {
+			planCtx = agent.WithPlannerBudgetLine(planCtx, b.plannerLine(t))
+		}
+		// round marker: each Plan() is one planner round; emit a boundary so the
+		// UI can separate rounds in the transcript (kind='round').
+		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
+			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
+		// what fired this round (worker done / finding; may be several — debounce
+		// coalesces a burst; empty for time/heartbeat wakes).
+		triggers := t.drainTriggers()
+		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		e.BeginLLMCall(t.ID)
+		met, reason, err := planner.Plan(planCtx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		e.EndLLMCall(t.ID)
+		switch {
+		case err != nil && ectx.Err() == nil:
+			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			e.noteTaskLLMFailure(t.ID) // 「想不了」不算「没想法」：空转计时重新起算
+			if e.proxyFailure != nil && isProxyFailure(err) {
+				e.proxyFailure(t.ID, err)
+			}
+		case met:
+			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
+			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
+			// 与 cancelExec/收尾同款守卫版：并发 pause 等状态变更竞争时，
+			// 非守卫 SetTaskStatus 会把终态硬写过去（如覆盖 pause 语义）。
+			if _, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
+			}
+			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
+			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
+			// 归为 stopped(而非 blocked)。
+			e.cancelExec(t.ID, agent.AbortGoalMet)
+		default:
+			log.Printf("[planner] task %s 规划完成", t.ID)
+		}
+		// 记下本轮有没有状态变化：有（或本轮判定目标达成）清零，否则累加，下一轮据此决定带不带硬指令。
+		if n := e.notePlannerRound(t.ID, met || productive); n >= plannerEmptyEscalateAt {
+			log.Printf("[planner] task %s 本轮无状态变化（未派意图 / 未判目标 / 未收束），连续 %d 轮", t.ID, n)
+		}
+		// 覆盖缺口提醒：这一轮没出错、也没判目标达成，看看有没有该点名交给下一轮的缺口。
+		if err == nil && !met {
+			e.nudgeCoverageGaps(t, time.Now())
+		}
+		// 每轮规划之后刷一次作战进度快照（没绑模式的任务直接返回）。
+		e.refreshEngagement(t)
+		e.touch(t.ID)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.notify:
+			runRound("edge") // worker 结束 / finding / kill / resume / seed 首轮
+		case <-heartbeat.C:
+			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
+			runRound("heartbeat")
+		}
+		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
+		resetPlannerTimer(heartbeat, interval)
+	}
+}
+
+// plannerRoundSkipped 是一轮规划开始前的各道闸，依次是：空转止损 / 预算是否刚判定它该收尾、这次唤醒
+// 能不能整轮省掉（图谱没变的心跳轮）、这个任务现在是不是根本不该规划（暂停 / 删除中 / 已终态 /
+// 收尾中）。返回 true = 本轮不跑。调用方已确认 LLM 可用（planner 非 nil）。
+func (e *Engine) plannerRoundSkipped(ctx context.Context, t *Task, src string) bool {
+	// 任务级空转止损放在最前面：图谱没变、意图在跑恰恰是空转任务的样子，不能让下面的「心跳瘦身」
+	// 把它一起跳掉。暂停 / 删除中 / 收尾中 / 已终态的任务在 claimIdleSettle 里自己就排除掉了。
+	if e.claimIdleSettle(ctx, t) {
+		return true
+	}
+	// 任务预算：每轮开头刷一次限额（改设置最晚下一轮生效）；用尽就结算，本轮不再规划。
+	if b := e.refreshBudget(t); b.exhausted() && e.claimBudgetSettle(ctx, t) {
+		return true
+	}
+	if src == "heartbeat" {
+		// idle 瘦身：静止期心跳先比对图谱签名（一次轻量 COUNT 查询）。无变化
+		// 且仍有在跑/排队意图 → 跳过完整 planner 会话——这类轮 99% 产 0 意图，
+		// 纯 LLM 空转。事件唤醒（notify 路径）不走此分支不受影响；无 active
+		// 意图时不跳过（防停摆硬底线依赖心跳轮兜底触发）。
+		if sig, ok := t.Store.GraphSignature(); ok {
+			if prev, had := e.plannerSig.Load(t.ID); had && prev.(string) == sig {
+				if active, err := t.Store.HasActiveIntent(); err == nil && active {
+					// 状态闸（heartbeatSkip）：paused/deleting/terminal 下不走跳过
+					// 捷径——跳过的 return 会把下方 goalless 收尾、终态推进等依赖
+					// 心跳轮兜底的检查一并短路，失管 run 永远无人接管/kill。
+					if heartbeatSkip(e.IsPaused(t.ID), e.IsDeleting(t.ID), isTerminalStatus(t.lifecycleSnapshot().Status)) {
+						log.Printf("[planner] task %s 心跳轮跳过（图谱无变化且意图在跑）", t.ID)
+						return true
+					}
+				}
+			}
+			e.plannerSig.Store(t.ID, sig)
+		}
+	}
+	if e.IsPaused(t.ID) {
+		return true // user-paused: don't plan
+	}
+	if e.IsDeleting(t.ID) {
+		return true
+	}
+	// terminal task (goals all met → done, or failed): the run is over. A
+	// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
+	// re-plan (it would burn an LLM round and re-confirm a settled result).
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return true
+	}
+	// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
+	// 触发常规规划轮;终局那一轮由协调器(settleTask)直接驱动,不走这里。
+	if e.isSettling(t.ID) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		var worker *agent.Worker
+		var resolveErr error
+		if slot.AgentKey != "" || slot.ProfileID > 0 {
+			if e.workerResolve == nil {
+				resolveErr = errors.New("pinned worker resolver unavailable")
+			} else {
+				worker, resolveErr = e.workerResolve(t, slot)
+				if worker == nil && resolveErr == nil {
+					resolveErr = errors.New("pinned worker resolver returned no worker")
+				}
+			}
+			e.reportSlotAvailability(t, slot, resolveErr)
+			if resolveErr != nil {
+				worker = nil
+			}
+		} else {
+			_, worker = e.snapshotFor(t)
+		}
+		if worker == nil {
+			if sleepCtx(ctx, 1500*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		if e.IsPaused(t.ID) {
+			if sleepCtx(ctx, 1000*time.Millisecond) {
+				return
+			}
+			continue // user-paused: don't claim/execute intents
+		}
+		if e.IsDeleting(t.ID) {
+			return
+		}
+		if e.isSettling(t.ID) {
+			if sleepCtx(ctx, 1000*time.Millisecond) {
+				return
+			}
+			continue // 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)
+		}
+		// 任务预算已用尽：不再领新意图，等收尾（账本还没有时就地建，顺带取基数）。
+		if e.budgetBlocksClaim(ctx, t) {
+			if sleepCtx(ctx, 1000*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		// 任务级熔断冷却（#4）：连续 blocked 触发后，冷却期内不领新意图——
+		// 模型侧故障未恢复前 claim 下一条只会连环 blocked、排干 frontier。
+		if until := e.fuseDeadline(t.ID); time.Now().Before(until) {
+			wait := until.Sub(time.Now())
+			if wait > 5*time.Second {
+				wait = 5 * time.Second
+			}
+			if sleepCtx(ctx, wait) {
+				return
+			}
+			continue
+		}
+		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			if sleepCtx(ctx, 1000*time.Millisecond) {
+				return
+			}
+			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
+		}
+		if !e.beginTaskOperation(t.ID) {
+			return
+		}
+		claimed := e.runWorkerStep(ctx, t, slot, worker)
+		e.decInflight(t.ID)
+		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
+			return
+		}
+	}
+}
+
+// runWorkerStep claims one intent from the frontier and fully settles it via
+// runIntent. Returns false when nothing was claimable. The pool worker loop is its
+// only caller.
+func (e *Engine) runWorkerStep(ctx context.Context, t *Task, slot WorkerSlot, worker *agent.Worker) bool {
+	intent := e.claimNext(t, slot)
+	if intent == nil {
+		return false
+	}
+	log.Printf("[worker %s] task %s 领取意图 #%d", slot.Name, t.ID, intent.ID)
+	return e.runIntent(ctx, t, slot.Name, worker, intent, "", "")
+}
+
+// runIntent executes and fully settles one already-claimed (state=running) intent.
+// Both the pool worker loop (via runWorkerStep) and the human-message handler (via
+// runDetachedIntent, a dedicated goroutine outside the worker pool) call it, so the
+// execute/retry/state-write logic lives in exactly one place. A non-empty message
+// is injected as this turn's input through ExecuteWithMessage; requestID keys the
+// transcript marker that dedups re-injection across model_error retries. The caller
+// must already hold one task-operation admission for the whole sequence so a delete
+// cannot observe quiescence between the LLM return and the final DB writes.
+func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
+	hasChatMessage := message != ""
+	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
+	e.touch(t.ID)
+	emit := func(r db.Activity) {
+		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
+			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
+		}
+		e.emitActivity(t, r)
+	}
+	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+	if ectx.Err() != nil || e.IsDeleting(t.ID) {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+		}
+		return true
+	}
+	if err := e.m.StartTaskRunSegment(t.ID); err != nil {
+		log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+	}
+	// per-work child context so the planner's kill_work can stop just this work.
+	workCtx, workCancel := context.WithCancelCause(ectx)
+	e.registerWork(intent.ID, workCancel)
+	// 预算：刷新任务账本，按需给这次 run 挂意图账本（工具钩子与用量出口都从 ctx 上取它）。
+	_, intentBudget := e.budgetForRun(t)
+	if intentBudget != nil {
+		workCtx = agent.WithIntentBudget(workCtx, intentBudget)
+		workCtx = llmrec.WithUsageSink(workCtx, intentBudget.Record)
+	}
+	// wrap the guard hooks so steer_work can inject a mid-run course-correction
+	// for THIS intent (drained before the worker's next tool call).
+	iid := intent.ID
+	taskEmit := func(a db.Activity) {
+		nid := iid
+		a.NodeID, a.Worker = &nid, name
+		emit(a)
+	}
+	label := fmt.Sprintf("%s · #%d", name, iid)
+	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
+	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
+	// 重跑一轮不该把额度清零重来。
+	hooks := steerHooks{
+		inner:  t.Guard.Hooks(),
+		drain:  func() (string, bool) { return e.drainSteer(iid) },
+		nudges: &atomic.Int64{},
+		limit:  e.emptyTurnNudgeLimit(),
+		label:  label,
+	}
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	e.BeginLLMCall(t.ID)
+	var reason harness.TerminalReason
+	var wrote agent.WriteCounts
+	var err error
+	if hasChatMessage {
+		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+	} else {
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+	}
+	if err != nil && e.proxyFailure != nil && isProxyFailure(err) {
+		e.proxyFailure(t.ID, err)
+	}
+	e.EndLLMCall(t.ID)
+	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
+	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
+	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
+	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
+	for attempt := 1; attempt <= maxRetries &&
+		retryableWorkerModelError(reason, err) &&
+		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
+			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
+		if sleepCtx(workCtx, retryBackoff) {
+			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
+		}
+		e.BeginLLMCall(t.ID)
+		if hasChatMessage {
+			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		} else {
+			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		}
+		e.EndLLMCall(t.ID)
+	}
+	// Capture kill state before detachWork cancels workCtx. kill = this work's
+	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
+	// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER
+	// unregister would always be true (unregister cancels it) → every completed
+	// work would be wrongly marked stopped.
+	workCause := context.Cause(workCtx)
+	killed := workCtx.Err() != nil && ectx.Err() == nil
+	action, completeWork := e.detachWork(intent.ID)
+	// A caller may stop waiting and release its in-memory reservation before the
+	// agent honors cancellation. The named context cause remains authoritative and
+	// still settles the stopped run into a recoverable state.
+	if action == "" {
+		switch {
+		case errors.Is(workCause, agent.AbortWorkPausedByUser):
+			action = "pause"
+		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
+			action = "cancel"
+		}
+	}
+	var controlErr error
+	defer func() { completeWork(controlErr) }()
+	if action == "pause" {
+		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 暂停状态落库失败: %v", name, t.ID, intent.ID, controlErr)
+			return true
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 已暂停", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return true
+	}
+	if action == "cancel" {
+		// Park the stopped run in paused before handing cleanup to the API. If the
+		// request disconnects after cancellation, the intent remains recoverable and
+		// a later cancel can finish cleanup instead of leaving a phantom running row.
+		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 取消栅栏落库失败: %v", name, t.ID, intent.ID, controlErr)
+			return true
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 已停止，等待取消清理", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return true
+	}
+	// if a pause cancelled this run mid-flight, return the intent to the frontier
+	// so it is re-claimed on resume — the worker will resume the prior LLM
+	// conversation from its transcript instead of restarting from scratch.
+	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 任务暂停回退失败: %v", name, t.ID, intent.ID, err)
+		}
+		return true
+	}
+	// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
+	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
+	if ectx.Err() != nil && e.isSettling(t.ID) {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, err)
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
+		e.recordIntentReflection(ctx, t, intent, "task_settling", wrote)
+		e.touch(t.ID)
+		return true
+	}
+	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
+	// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
+	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
+		e.recordIntentReflection(ctx, t, intent, "task_done", wrote)
+		e.touch(t.ID)
+		return true
+	}
+	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
+	if killed {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+			log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, err)
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 被终止(stopped)", name, t.ID, intent.ID)
+		e.recordIntentReflection(ctx, t, intent, "killed", wrote)
+		e.touch(t.ID)
+		t.Notify()
+		return true
+	}
+	if err != nil {
+		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
+		e.noteTaskLLMFailure(t.ID) // 「想不了」不算「没想法」：空转计时重新起算
+	}
+	// terminal分流：撞步数上限 ≠ 完成。max_turns→exhausted（规划者据此知道这个方向
+	// 试过但没真正做完、需换角度，而非当成已覆盖永久跳过）；出错→blocked；正常→done。
+	state := "done"
+	switch {
+	case err != nil:
+		state = "blocked"
+	case reason == harness.ReasonMaxTurns:
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
+	case reason == harness.ReasonTimeout:
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	case reason == harness.ReasonRefused:
+		// 模型连续安全拒答（拒答探针纠偏无效）：标 blocked+refused 而非 done
+		// ——否则 worker 的空文字会被当正常产出，任务静默停摆（artex-hm 实证）。
+		state = "blocked"
+		log.Printf("[worker %s] intent %d 模型连续拒答(blocked:model_refused)", name, intent.ID)
+	case intentBudget != nil && intentBudget.SelfExhausted():
+		// 被自己的预算掐断：与撞步数上限同类——试过但没真正做完。
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 意图预算用尽(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	}
+	if state == "blocked" && reason == harness.ReasonRefused {
+		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedRefused)
+	} else if state == "blocked" && isTaskLLMChainExhausted(err) {
+		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
+	} else {
+		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
+		}
+	}
+	// 终态反思（不调模型）：赶在下面唤醒规划者之前写，下一轮态势里就带着这条教训。
+	e.recordIntentReflection(ctx, t, intent, settleReflectionReason(settleOutcome{
+		State:          state,
+		Reason:         string(reason),
+		BudgetSpent:    intentBudget != nil && intentBudget.SelfExhausted(),
+		Refused:        state == "blocked" && reason == harness.ReasonRefused,
+		QuotaExhausted: state == "blocked" && isTaskLLMChainExhausted(err),
+	}), wrote)
+	// 任务级熔断计数（#4）：quota blocked 走既有自动重开链不计入；正常 done 清零。
+	if state == "blocked" && !isTaskLLMChainExhausted(err) {
+		e.noteTaskBlocked(t.ID)
+	} else if state == "done" {
+		e.blockedStreak.Delete(t.ID)
+	}
+	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
+	// 路由给 fofa_scout 的测绘意图：把它登记的资产上的产品查一遍本地 PoC 库与离线漏洞库、各写一条事实，赶在唤醒 planner 之前。
+	e.linkScoutPocs(ectx, t, intent, taskEmit)
+	e.linkScoutVulns(ectx, t, intent, taskEmit)
+	// 这一条跑完了，看一眼任务预算：用尽就结算（用量出口只标记，结算在规划轮开头 / 领意图前 / 这里做）。
+	e.claimBudgetSettle(ctx, t)
+	e.touch(t.ID)
+	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	return true
+}
+
+// noteTaskBlocked bumps the task's consecutive-blocked streak and trips the fuse
+// once the threshold is reached (workers then stop claiming for the cooldown).
+func (e *Engine) noteTaskBlocked(taskID string) {
+	streak := 1
+	if v, ok := e.blockedStreak.Load(taskID); ok {
+		streak = v.(int) + 1
+	}
+	if fused, next := fuseDecision(streak, e.fuseDeadline(taskID), time.Now()); fused {
+		e.fuseUntil.Store(taskID, next)
+		e.blockedStreak.Store(taskID, 0)
+		log.Printf("[engine] task %s 连续 %d 个意图 blocked，任务熔断冷却 %v（期间不领新意图）", taskID, streak, taskFuseCooldown)
+		return
+	}
+	e.blockedStreak.Store(taskID, streak)
+}
+
+// fuseDeadline returns the task's active fuse deadline (zero time = no fuse).
+func (e *Engine) fuseDeadline(taskID string) time.Time {
+	if v, ok := e.fuseUntil.Load(taskID); ok {
+		return v.(time.Time)
+	}
+	return time.Time{}
+}
+
+// fuseDecision is the pure gate behind the task fuse: a fresh streak at or past
+// the threshold trips the fuse (returns the new deadline); an already-running
+// fuse is reported so the caller keeps waiting instead of re-tripping.
+func fuseDecision(streak int, until, now time.Time) (fuse bool, next time.Time) {
+	if now.Before(until) {
+		return true, until // already cooling down: keep the existing deadline
+	}
+	if streak >= taskFuseThreshold {
+		return true, now.Add(taskFuseCooldown)
+	}
+	return false, time.Time{}
+}
+
+// runDetachedIntent runs one paused intent OUTSIDE the worker pool in its own
+// goroutine — the human-message path. It transitions the intent paused->running
+// itself (never through 'open'), so the pool, which only claims 'open', can never
+// race it; the "at most one run per intent" invariant still holds because winning
+// the CAS is the sole entry and work[intentID] was cleared when the pause settled.
+// Because it does not compete for a frontier slot, a user message continues the
+// worker immediately even when all pool slots are busy (mirroring how the
+// main-agent chat handler starts its run directly). The spawned goroutine owns one
+// task-operation admission for the whole run and roots its context at ctx (pass the
+// server root, never the HTTP request, so a disconnect cannot strand the run while
+// task pause/delete/shutdown still stops it). Returns an error if the run could not
+// be started; the intent is left untouched in that case.
+func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
+	// chat 续跑的独立入口，不经 Engine.Run：档位 Runtime 必须在这里另装一次，
+	// 否则这条链上的 worker 拿不到档位（范围闸门会按「无 Runtime→放行」处理）。
+	// 与 Engine.Run 同一条严格判点：快照读不到且无缓存 → 拒绝启动。
+	ctx, err := profileRuntimeForStart(ctx, e.profileDB(), t)
+	if err != nil {
+		return err
+	}
+	// chat 续跑同样每次真正启动取一次换档告知（此处尚未持 deleteMu，无遗留 94 的问题）。
+	// runIntent 会再调 execContextFor 命中预置的 execCtx（无 Runtime），真正把告知送进去的是
+	// withCachedProfileRuntime 的优先级 ①（读 runProfiles）。
+	ctx = e.withRunProfileNotice(ctx, t)
+	e.resetIdleClock(t.ID)    // 人工直投是人的动作：空转计时从头来
+	e.clearPlannerEmpty(t.ID) // 之前攒下的连续空轮也不带进新一轮
+	if !e.beginTaskOperation(t.ID) {
+		return fmt.Errorf("task is being deleted")
+	}
+	release := true
+	defer func() {
+		if release {
+			e.decInflight(t.ID)
+		}
+	}()
+	node, err := t.Store.GetNode(intentID)
+	if err != nil {
+		return err
+	}
+	if node == nil || node.Kind != db.KindIntent {
+		return fmt.Errorf("intent not found")
+	}
+	owner := node.Owner
+	var worker *agent.Worker
+	if value, ok := e.slotPlans.Load(t.ID); ok {
+		if plan, ok := value.(map[string]WorkerSlot); ok {
+			if sl, found := plan[owner]; found && (sl.ProfileID > 0 || sl.AgentKey != "") {
+				if e.workerResolve == nil {
+					return fmt.Errorf("意图所属的 worker(%s) 不可用：worker resolver unavailable", owner)
+				}
+				worker, err = e.workerResolve(t, sl)
+				if err != nil || worker == nil {
+					if err == nil {
+						err = errors.New("worker resolver returned no worker")
+					}
+					return fmt.Errorf("意图所属的 worker(%s) 不可用：%w", owner, err)
+				}
+			}
+		}
+	}
+	if worker == nil {
+		_, worker = e.snapshotFor(t)
+		if worker == nil {
+			return fmt.Errorf("worker 尚未就绪")
+		}
+	}
+	changed, err := t.Store.CompareAndSetIntentState(intentID, "paused", "running")
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图不再是 paused 状态", db.ErrIntentStateConflict)
+	}
+	node.State, node.Owner = "running", "chat"
+	// Record the human turn as a visible activity BEFORE the run starts, so it is
+	// ordered ahead of any worker step and never appears without the run happening.
+	// Keep the UI copy concise; ExecuteWithMessage writes the server-resolved
+	// reference snapshot into the intent transcript as the LLM input.
+	uid := intentID
+	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
+	release = false // ownership of the admission passes to the goroutine
+	go func() {
+		defer e.decInflight(t.ID)
+		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
+	}()
+	return nil
+}
+
+func taskExecutionPaused(cause error) bool {
+	var abort *agent.AbortCause
+	if !errors.As(cause, &abort) {
+		return false
+	}
+	switch abort.Code {
+	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_on_reload", "paused_race_guard",
+		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "profile_start_blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// claimNext claims the next open intent for one slot. slot.AgentKey routes the
+// view: "" sees only unattributed intents (legacy pool behavior), a dedicated
+// agent key sees only intents whose payload.agent matches — cross-class claims
+// fail atomically inside ClaimIntentForAgent.
+//
+// 绑了 SRC 作战模式的任务多两条规则（分诊先行、同 URL 去重），见 claimNextSRC。
+func (e *Engine) claimNext(t *Task, slot WorkerSlot) *db.Node {
+	if t.engagementMode() == engagement.ModeSRC {
+		return e.claimNextSRC(t, slot)
+	}
+	fr, _ := t.Store.FrontierForAgent(20, slot.AgentKey)
+	for _, in := range fr {
+		if ok, _ := t.Store.ClaimIntentForAgent(in.ID, slot.Name, slot.AgentKey); ok {
+			return in
+		}
+	}
+	return nil
+}

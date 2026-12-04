@@ -1,0 +1,15 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 密钥与切号状态（Key 唯一存放位，禁入库禁外发）
+.env
+.fofa_state.json
+fofa_accounts.md

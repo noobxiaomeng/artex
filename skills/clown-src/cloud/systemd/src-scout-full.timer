@@ -1,0 +1,11 @@
+[Unit]
+Description=src-scout full recon daily 02:40
+
+[Timer]
+OnCalendar=*-*-* 02:40:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=src-scout-full.service
+
+[Install]
+WantedBy=timers.target

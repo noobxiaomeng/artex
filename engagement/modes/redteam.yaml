@@ -1,0 +1,153 @@
+key: redteam
+order: 5
+name: 红队攻击模拟
+tagline: 以目标资产失陷为成功标准，模拟真实攻击者链路
+description: 面向红蓝对抗的攻击模拟。不追求漏洞数量，只追求「打穿」：外网立足、权限维持、内网横移、目标达成。强调隐蔽性和可复盘的攻击链路。
+category: offensive
+entry_box: black
+target_box: grey
+exposure: stealth
+profile: redteam
+fit:
+- 红蓝对抗演练
+- 以打穿核心系统为验收标准
+- 需要检验蓝队检测能力
+constraints:
+- kind: deny
+  text: 严禁触碰工控、医疗等生命线系统
+- kind: must
+  text: 所有持久化操作需登记并在结束后清理
+- kind: deny
+  text: 禁止使用真实钓鱼邮件，社工演练须走审批
+- kind: must
+  text: 操作留痕：每条命令、每个上传文件必须可追溯
+deliverables:
+- 攻击链路图
+- 失陷资产清单
+- 检测规避复盘
+default_goal: 拿下至少 1 个边界系统并形成可复盘的攻击链，最终触达核心目标。
+default_description: 红队攻击模拟：以打穿目标核心资产为成功标准，输出完整攻击链路与检测复盘。
+seed_first_intent: false
+stages:
+- id: rt-foothold
+  name: 外网立足
+  short: 立足
+  intent: 通过暴露面找到一个可执行代码/可登录的入口，取得第一个据点。
+  box: black
+  actions:
+  - 暴露面测绘
+  - 边界漏洞利用
+  - 弱口令
+  - 供应链入口
+  budget: 35
+  deliverables:
+  - 据点清单
+  - 入口漏洞证据
+  gates:
+  - id: rt-foothold-done
+    label: 取得可交互据点
+    kind: evidence
+    manual: true
+    when: "findings > 0 && evidenced >= findings"
+    criterion: 获得命令执行、可用凭据或可登录的后台权限之一，并留存证据。
+- id: rt-persist
+  name: 权限维持
+  short: 维持
+  intent: 建立稳定的回连通道，保证后续操作不因单点失效而中断。
+  box: grey
+  actions:
+  - 建立隧道
+  - 凭据收集
+  - 计划任务/服务
+  budget: 15
+  deliverables:
+  - 通道登记表
+  - 凭据清单
+  gates:
+  - id: rt-persist-done
+    label: 稳定通道可用
+    kind: evidence
+    manual: true
+    criterion: 至少一条独立于初始漏洞的回连通道可用，且已登记。
+- id: rt-enum
+  name: 内网侦察
+  short: 侦察
+  intent: 以据点为跳板测绘内网：网段、主机、域控、可达服务。
+  box: grey
+  actions:
+  - 内网存活探测
+  - 端口服务识别
+  - 域信息收集
+  - 凭据喷洒
+  budget: 20
+  deliverables:
+  - 内网资产图
+  - 路径规划
+  gates:
+  - id: rt-enum-map
+    label: 内网拓扑已成型
+    kind: artifact
+    manual: false
+    when: "assets > 1"
+    criterion: 内网资产图含存活主机与关键服务，标注通往目标的最短路径。
+- id: rt-lateral
+  name: 横向移动
+  short: 横向
+  intent: 利用凭据与漏洞逐跳推进，直到触达任务目标资产。
+  box: grey
+  actions:
+  - 凭据复用
+  - 远程执行
+  - 票据利用
+  - 跳板搭建
+  budget: 25
+  deliverables:
+  - 横移路径
+  - 目标控制证据
+  gates:
+  - id: rt-lateral-target
+    label: 触达目标资产
+    kind: evidence
+    manual: true
+    criterion: 取得目标任务所要求的主机/系统的控制权，并留存证据。
+- id: rt-report
+  name: 链路复盘
+  short: 复盘
+  intent: 整理完整攻击链、蓝队检测盲区与清理记录。
+  box: grey
+  actions:
+  - 链路还原
+  - 检测复盘
+  - 后门清理
+  budget: 5
+  deliverables:
+  - 攻击链路图
+  - 清理确认单
+  gates:
+  - id: rt-report-done
+    label: 链路与清理均完成
+    kind: artifact
+    manual: true
+    criterion: 攻击链可逐步复述；所有持久化后门已确认清理。
+evolutions:
+- id: rt-evo-source
+  trigger: 据点主机上发现源码或构建产物
+  signals:
+  - /var/www 源码
+  - jar/war 包
+  - CI 配置
+  - 构建脚本
+  to_mode: code-audit
+  to_box: white
+  action: auto
+  rationale: 从据点主机拿到的源码可直接审计，快速找到通往核心系统的下一跳漏洞。
+- id: rt-evo-dc
+  trigger: 触达域控或核心数据库
+  signals:
+  - 域控可登录
+  - 数据库可达
+  - 堡垒机
+  to_stage: rt-report
+  to_box: grey
+  action: auto
+  rationale: 目标已达成，继续横移只会扩大影响面，应立即转入复盘与清理。

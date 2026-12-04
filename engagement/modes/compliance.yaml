@@ -1,0 +1,106 @@
+key: compliance
+order: 7
+name: 合规基线评估
+tagline: 以等保/行业基线为准绳，产出可交付的差距清单
+description: 面向等保测评、行业监管要求的合规评估。以基线核查为主、渗透验证为辅，强调可审计、可交付、可整改，不做超出基线范围的深度利用。
+category: compliance
+entry_box: grey
+target_box: grey
+exposure: stealth
+profile: general
+fit:
+- 等保测评前的自查
+- 监管检查前的合规差距梳理
+- 需要整改工单的甲方项目
+constraints:
+- kind: must
+  text: 严格按基线条目核查，不做基线外的深度利用
+- kind: must
+  text: 所有核查项必须留存截图或命令输出
+- kind: deny
+  text: 不得修改目标配置，整改建议由甲方执行
+deliverables:
+- 基线核查表
+- 差距清单
+- 整改建议工单
+default_goal: 完成全部基线条目核查，输出可交付的差距清单与整改建议。
+default_description: 按等保/行业基线对目标做合规评估，逐项核查并输出差距与整改建议。
+seed_first_intent: false
+stages:
+- id: cp-asset
+  name: 资产与定级确认
+  short: 定级
+  intent: 确认系统定级、边界与资产清单，明确核查范围。
+  box: grey
+  actions:
+  - 资产盘点
+  - 定级确认
+  - 边界确认
+  budget: 15
+  deliverables:
+  - 资产清单
+  - 范围确认单
+  gates:
+  - id: cp-asset-done
+    label: 范围确认单签署
+    kind: approval
+    manual: true
+    criterion: 资产清单与定级结果经甲方确认。
+- id: cp-baseline
+  name: 基线逐项核查
+  short: 核查
+  intent: 按基线条目核查主机/应用/数据/管理四个层面。
+  box: grey
+  actions:
+  - 配置核查
+  - 账户与权限核查
+  - 日志与审计核查
+  budget: 45
+  deliverables:
+  - 基线核查表
+  gates:
+  - id: cp-baseline-covered
+    label: 条目全部覆盖
+    kind: artifact
+    manual: false
+    when: "facts > 0"
+    criterion: 每个基线条目有结论（符合/不符合/不适用）与证据。
+- id: cp-verify
+  name: 轻量渗透验证
+  short: 验证
+  intent: 对核查中发现的疑似风险做最小化验证，避免误报。
+  box: grey
+  actions:
+  - 弱口令验证（授权内）
+  - 未授权访问验证
+  - 配置缺陷验证
+  budget: 25
+  deliverables:
+  - 验证记录
+  gates:
+  - id: cp-verify-proof
+    label: 疑似项已定性
+    kind: evidence
+    manual: false
+    when: "findings > 0 && evidenced >= findings"
+    criterion: 所有「疑似不符合」项均给出验证结论与证据。
+- id: cp-report
+  name: 合规报告
+  short: 报告
+  intent: 输出差距清单与整改建议，可直接转为整改工单。
+  box: grey
+  actions:
+  - 生成报告
+  - 排序整改优先级
+  budget: 15
+  deliverables:
+  - 合规报告
+  - 整改工单
+  gates:
+  - id: cp-report-done
+    label: 报告可交付
+    kind: artifact
+    manual: true
+    when: "reported > 0 || task_terminal"
+    criterion: 报告含条目结论、证据索引、整改建议与优先级。
+evolutions: []

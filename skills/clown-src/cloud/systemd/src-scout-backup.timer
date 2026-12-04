@@ -1,0 +1,10 @@
+[Unit]
+Description=Run src-scout backup daily 04:10
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

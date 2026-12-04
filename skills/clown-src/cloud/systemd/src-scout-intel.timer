@@ -1,0 +1,11 @@
+[Unit]
+Description=src-scout intel sync daily 03:30
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=src-scout-intel.service
+
+[Install]
+WantedBy=timers.target
