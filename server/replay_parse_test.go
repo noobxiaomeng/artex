@@ -216,6 +216,207 @@ func TestParseCurlQuotingVariants(t *testing.T) {
 	}
 }
 
+// 回归（审计 go-server-7-k1）：curl 的 -H / -d 取值里可能带完整地址（Referer/Origin、
+// 正文里的 next=https://…）。请求 URL 必须取命令行里真正的那个地址，不能取「最左的
+// http(s) 串」——否则重发会把带 Cookie/Authorization 的请求发到那个主机去。
+func TestParseCurlURLNotTakenFromHeaderOrBody(t *testing.T) {
+	cases := []struct {
+		name, input, wantURL, wantHost string
+	}{
+		{
+			name:    "头部值里带地址（Referer）",
+			input:   `curl -H 'Referer: https://evil.example/p' https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "头部值里带地址（Origin，双引号）",
+			input:   `curl -H "Origin: http://evil.example" http://real.example/api`,
+			wantURL: "http://real.example/api", wantHost: "real.example",
+		},
+		{
+			name:    "正文值里带地址",
+			input:   `curl -d 'next=https://evil.example/x' https://real.example/login`,
+			wantURL: "https://real.example/login", wantHost: "real.example",
+		},
+		{
+			name:    "bash 的 $'…' 引号地址",
+			input:   `curl $'https://real.example/y' -H 'Accept: */*'`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		// 下面几组是第 2 轮复审指出的残留：短选项贴值 / 长选项等号 / 带取值的其它开关。
+		{
+			name:    "短选项贴单引号（-H'…'）",
+			input:   `curl -H'Referer: https://evil.example/p' https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "短选项贴双引号（-H\"…\"）",
+			input:   `curl -H"Referer: https://evil.example/p" https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "长选项等号（--header=…）",
+			input:   `curl --header='Referer: https://evil.example/p' https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "短选项等号（-H=…）",
+			input:   `curl -H='Referer: https://evil.example/p' https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "正文贴值（-d'{…}'）",
+			input:   `curl -d'{"next": "https://evil.example/x"}' https://real.example/login`,
+			wantURL: "https://real.example/login", wantHost: "real.example",
+		},
+		{
+			name:    "-e / --referer（curl 专门设置 Referer 的开关）",
+			input:   `curl -e 'https://evil.example/p' https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "--referer 空格形态",
+			input:   `curl --referer https://evil.example/p https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "-x 代理地址（最常见的指定代理写法）",
+			input:   `curl -x http://127.0.0.1:8080 https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "--proxy 带凭据",
+			input:   `curl --proxy 'http://u:p@127.0.0.1:8080' https://real.example/y -H 'Cookie: a=1'`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "-b / -A / -o 的取值是地址",
+			input:   `curl -b 'https://evil.example/x' -A 'https://evil.example/y' -o https://evil.example/z https://real.example/q`,
+			wantURL: "https://real.example/q", wantHost: "real.example",
+		},
+		{
+			name:    "--url 指定的才是请求目标",
+			input:   `curl -H 'X: 1' --url https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "无引号的 -H 贴值",
+			input:   `curl -HReferer:https://evil.example/p https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并的无取值开关（-sS）不影响取址",
+			input:   `curl -sS -kL https://real.example/y -d 'next=https://evil.example/x'`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		// 下面几组是第 3 轮复审指出的残留：合并短选项里带取值的字母（curl 的语义是
+		// 从左往右，第一个带取值的字母吃掉其后全部作为取值），以及白名单漏掉的
+		// 「吃掉下一个词」的长/短开关。
+		{
+			name:    "合并短选项 -sXPOST（= -s -X POST）",
+			input:   `curl -sXPOST https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sSXPATCH",
+			input:   `curl -sSXPATCH https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sXPOST 后面跟 -e 取值",
+			input:   `curl -sXPOST -e https://evil.example/p https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -kXPOST 后面跟 -b 取值",
+			input:   `curl -kXPOST -b https://evil.example/c https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sXPOST 后面跟 --proxy",
+			input:   `curl -sXPOST --proxy http://127.0.0.1:8080 https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "--doh-url 的取值是地址",
+			input:   `curl --doh-url https://dns.example/dns-query https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "-K / --config 的取值是地址",
+			input:   `curl -K https://evil.example/cfg https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "-D / --dump-header 的取值是地址",
+			input:   `curl -D https://evil.example/h.txt https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "--trace 的取值是地址",
+			input:   `curl --trace https://evil.example/t https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "--request-target 的取值是地址",
+			input:   `curl --request-target https://evil.example https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		// 第 4 轮复审：合并短选项里「带取值的字母在合并串末尾、取值另起一词」的形态
+		// （-sx <proxy>、-se <referer>…）。splitCurlFlag 必须返回命中的那个字母，否则
+		// curlRequestURL 把取值词当成请求目标。
+		{
+			name:    "合并短选项 -sx 代理（取值在下一个词）",
+			input:   `curl -sx http://127.0.0.1:8080 https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -se Referer（取值在下一个词）",
+			input:   `curl -se https://evil.example/p https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sb Cookie（取值在下一个词）",
+			input:   `curl -sb https://evil.example/c https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sA UA（取值在下一个词）",
+			input:   `curl -sA https://evil.example/u https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -so 输出文件（取值在下一个词）",
+			input:   `curl -so https://evil.example/o https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -sT 上传文件（取值在下一个词）",
+			input:   `curl -sT https://evil.example/t https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+		{
+			name:    "合并短选项 -kD 头部转储（取值在下一个词）",
+			input:   `curl -kD https://evil.example/d https://real.example/y`,
+			wantURL: "https://real.example/y", wantHost: "real.example",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, err := parseReplayInput("curl", c.input, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.URL != c.wantURL || p.Host != c.wantHost {
+				t.Fatalf("url=%q host=%q，期望 %q / %q", p.URL, p.Host, c.wantURL, c.wantHost)
+			}
+			if got := p.Headers["Host"]; got != c.wantHost && got != "" {
+				t.Fatalf("Host 头回填成了 %q", got)
+			}
+		})
+	}
+}
+
 func TestParseBurpMissingBlankLineAndFoldedHeaders(t *testing.T) {
 	// 头部后面漏了空行：第一条不像头部的行起算正文。
 	p, err := parseReplayInput("burp", "POST /x HTTP/1.1\nHost: a.test\nContent-Type: application/x-www-form-urlencoded\nuser=admin&pass=1", "")

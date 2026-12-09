@@ -86,6 +86,15 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	// Close the enqueue-to-complete window: ordinary writes to these tables
+	// conflict with this lock. Anything committed before it is caught below;
+	// anything later waits for this transaction's rollback/commit.
+	if err := lockTaskArchiveManualTables(tx); err != nil {
+		return err
+	}
+	if err := rejectTaskArchiveManualData(tx, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -211,8 +220,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	// The task row exists as an archived stub. Restore its global references only
 	// when the current instance still owns them; never recreate categories/profiles.
 	taskRows, err := decodeArchiveRows(snapshot.Tables["tasks"])
-	if err != nil || len(taskRows) != 1 {
-		return nil, fmt.Errorf("restore task row: expected one row: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("restore task row: %w", err)
+	}
+	if len(taskRows) != 1 {
+		return nil, fmt.Errorf("restore task row: expected one row, got %d", len(taskRows))
 	}
 	taskRow := taskRows[0]
 	categoryID, _ := jsonInt64(taskRow["category_id"])

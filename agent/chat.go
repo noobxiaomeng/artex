@@ -10,6 +10,8 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -115,24 +117,63 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ws.Enabled = false
 	}
 
+	sbMgr := sandbox.Default()
+	sandboxActive := sbMgr != nil && sbMgr.Enabled()
+	sbTarget := sandbox.Target{Scope: sandbox.ScopeSession, OwnerID: sessionID}
+	if preset, ok := sandbox.TargetFrom(ctx); ok && preset.Valid() {
+		sbTarget = preset
+	}
+
 	// Per-session working directory: <workDir>/sessions/<sessionID>/
-	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
+	// When bound to a task sandbox (e.g. task-scoped reporter screenshots), use
+	// that task's workspace root so screenshots land directly in tasks/<id>/.
 	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	if sandboxActive && sbTarget.Scope == sandbox.ScopeTask {
+		sessionWorkDir = sbMgr.Config().LocalRootFor(sbTarget)
+	}
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
-	base := actool.DefaultTools()
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	base := guardedDefaultTools()
+	displayWorkDir := sessionWorkDir
+	displayDataDir := c.workDir
+	if sandboxActive {
+		sbMgr.Acquire(sbTarget)
+		defer sbMgr.Release(sbTarget)
+		ctx = sandbox.WithTarget(ctx, sbTarget)
+		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		base = wrapSandboxFileTools(base, hostRoot, "")
+		displayWorkDir = sandbox.ContainerWorkDir
+		displayDataDir = sandbox.ContainerWorkDir
+	}
+	ctx = WithRunInfo(ctx, chatRunInfo(ctx, sessionID, sessionWorkDir))
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(chatSystem(ctx, agentKey, c.workDir, sessionWorkDir), def)
+	system, boundary := deferredSystem(chatSystem(ctx, agentKey, displayDataDir, displayWorkDir), def)
 	proxyAddr := c.proxyAddr
 	if c.proxyAddrFn != nil {
 		proxyAddr = c.proxyAddrFn()
+	}
+	srcID := traffic.SourceIdentity{
+		Scope:     string(sbTarget.Scope),
+		OwnerID:   sbTarget.OwnerID,
+		SessionID: sessionID,
+	}
+	webFetchProxy := proxyAddr
+	if c.proxyCACert != "" && proxyAddr != "" {
+		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
+	}
+	bashEnv := proxyEnv(webFetchProxy, c.proxyCACert)
+	if sandboxActive {
+		if proxyAddr != "" && c.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
+			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
+		} else {
+			bashEnv = sbMgr.ProxyEnv(proxyAddr != "")
+		}
 	}
 	// 联网工具不在 CoreTool 列表里，只能按档在这里关（见 agent/profile_filter.go）。
 	net := sessionNetToolsFor(ctx, ws)
@@ -144,22 +185,20 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:     def.Deferred,
 		UnlockSet:         def.Unlock,
 		PermissionMode:    permission.ModeBypass,
-		EnableWebFetch:    net.AllowWebFetch,                           // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchUserAgent: webFetchUA(),                                // 出站 UA 永不携带工具标识（防指纹封禁）
-		RefusalGuard:      RefusalGuardFromCtx(ctx), // 拒答探针：按执行口径生成；standard=纠偏→二连拒→ReasonRefused，no_refusal 放宽到三连拒（防空事实静默停摆）
-		WebFetchProxy:     proxyAddr,
+		EnableWebFetch:    net.AllowWebFetch,
+		WebFetchUserAgent: webFetchUA(),
+		RefusalGuard:      RefusalGuardFromCtx(ctx),
+		WebFetchProxy:     webFetchProxy,
 		WebFetchCACert:    c.proxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    net.AllowWebSearch && ws.Enabled && ws.Backend != "deepseek",
 		WebSearchBackend:   ws.Backend,
 		BraveSearchAPIKey:  ws.BraveKey,
 		TavilySearchAPIKey: ws.TavilyKey,
 		WebSearchProxy:     ws.Proxy,
-		BashEnv:            proxyEnv(proxyAddr, c.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		BashBaseEnv:        shellBaseEnv(),                     // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
+		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA
+		BashBaseEnv:        shellBaseEnv(),
 		WorkingDir:         sessionWorkDir,
-		MaxTurns:           maxTurns,
 		MaxDuration:        maxDuration,
 		Compaction:         compactionConfig(c.window),
 		Todos:              actool.NewTodoStore(),
@@ -168,7 +207,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
 		// 命中预算(步数)→ SDK 跑收尾:输出一句总结。Prompt 与收尾轮数按本 agent key 后台可编辑
 		// (自定义 agent 各自一份;留空/0 用通用默认:10 轮)。
-		Settlement:   wrapupSettlement(agentKey, nil),
+		Settlement:   wrapupSettlement(agentKey, settlementDisabledShellTools),
 		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
@@ -182,7 +221,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, c.window, noaWarn("chat-"+sessionID))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newAgentSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.

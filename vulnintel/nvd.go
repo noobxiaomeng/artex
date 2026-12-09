@@ -218,7 +218,7 @@ func normalizeCVE(c nvdCVE) (Record, bool) {
 		ID:                id,
 		Published:         parseNVDTime(c.Published),
 		LastModified:      parseNVDTime(c.LastModified),
-		Status:            truncateRunes(c.VulnStatus, maxStatusRunes),
+		Status:            truncateRunes(cleanText(c.VulnStatus), maxStatusRunes),
 		Summary:           truncateRunes(cleanText(englishDescription(c.Descriptions)), MaxSummaryRunes),
 		CWE:               cweIDs(c.Weaknesses),
 		SSVCExploitation:  ssvcExploitation(c.Metrics),
@@ -261,7 +261,7 @@ func cweIDs(weaknesses []struct {
 	out := []string{}
 	for _, w := range weaknesses {
 		for _, d := range w.Description {
-			id := strings.ToUpper(strings.TrimSpace(d.Value))
+			id := strings.ToUpper(cleanText(d.Value))
 			if !strings.HasPrefix(id, "CWE-") || slices.Contains(out, id) || len(out) >= maxCWEs {
 				continue
 			}
@@ -292,8 +292,8 @@ func bestCVSS(v31, v30 []nvdCVSS) (score float64, severity, vector string) {
 	for _, list := range [][]nvdCVSS{v31, v30} {
 		if best, ok := bestOf(list); ok {
 			return clampScore(best.CVSSData.BaseScore),
-				strings.ToUpper(truncateRunes(best.CVSSData.BaseSeverity, maxSeverityRuns)),
-				truncateRunes(best.CVSSData.VectorString, maxVectorRunes)
+				strings.ToUpper(truncateRunes(cleanText(best.CVSSData.BaseSeverity), maxSeverityRuns)),
+				truncateRunes(cleanText(best.CVSSData.VectorString), maxVectorRunes)
 		}
 	}
 	return 0, "", ""
@@ -331,14 +331,14 @@ func normalizeRefs(refs []nvdReference) []Ref {
 	out := []Ref{}
 	seen := map[string]bool{}
 	for _, r := range refs {
-		u := truncateRunes(strings.TrimSpace(r.URL), maxURLRunes)
+		u := truncateRunes(cleanText(r.URL), maxURLRunes)
 		if !httpURL(u) || seen[u] || len(out) >= MaxRefs {
 			continue
 		}
 		seen[u] = true
 		ref := Ref{URL: u}
 		for _, tag := range r.Tags {
-			if tag = truncateRunes(strings.TrimSpace(tag), maxRefTagRunes); tag != "" && !slices.Contains(ref.Tags, tag) && len(ref.Tags) < maxRefTags {
+			if tag = truncateRunes(cleanText(tag), maxRefTagRunes); tag != "" && !slices.Contains(ref.Tags, tag) && len(ref.Tags) < maxRefTags {
 				ref.Tags = append(ref.Tags, tag)
 			}
 		}
@@ -374,7 +374,7 @@ func cpeConstraints(configurations []struct {
 					Source:     "nvd",
 					VendorKey:  truncateRunes(ProductKey(unescapeCPE(parts[3])), MaxProductRunes),
 					ProductKey: truncateRunes(ProductKey(unescapeCPE(parts[4])), MaxProductRunes),
-					CPEURI:     truncateRunes(strings.Join(parts[:5], ":"), maxCPERunes),
+					CPEURI:     truncateRunes(cleanText(strings.Join(parts[:5], ":")), maxCPERunes),
 				}
 				if c.ProductKey == "" {
 					continue
@@ -414,7 +414,7 @@ func cpeRule(m nvdCPEMatch, parts []string) (Rule, bool) {
 	if version == "*" {
 		return Rule{Affected: true, Op: "any"}, true
 	}
-	if len(parts) > 6 && parts[6] != "*" {
+	if len(parts) > 6 && parts[6] != "*" && parts[6] != "-" {
 		version += "-" + parts[6]
 	}
 	rules := ParseAffectedVersion(version)
@@ -468,7 +468,7 @@ func affectedConstraints(affected []nvdAffected) []Constraint {
 func affectedVersionRules(v nvdVersion) []Rule {
 	affected := v.Status != "unaffected"
 	if v.Status != "" && v.Status != "affected" && v.Status != "unaffected" {
-		return []Rule{{Affected: true, Op: "unknown", Raw: truncateRunes(v.Version, 100)}} // status 说不清：判不出
+		return []Rule{{Affected: true, Op: "unknown", Raw: truncateRunes(cleanText(v.Version), 100)}} // status 说不清：判不出
 	}
 	if v.LessThan != "" || v.LessThanOrEqual != "" {
 		return lessThanRules(v, affected)
@@ -491,12 +491,12 @@ func lessThanRules(v nvdVersion, affected bool) []Rule {
 		end, endIncl = v.LessThanOrEqual, true
 	}
 	if _, ok := parseVersion(end); !ok {
-		return []Rule{{Affected: true, Op: "unknown", Raw: truncateRunes(v.Version+" < "+end, 100)}}
+		return []Rule{{Affected: affected, Op: "unknown", Raw: truncateRunes(v.Version+" < "+end, 100)}}
 	}
 	start, startIncl := "", false
 	if v.Version != "0" {
 		if _, ok := parseVersion(v.Version); !ok {
-			return []Rule{{Affected: true, Op: "unknown", Raw: truncateRunes(v.Version+" < "+end, 100)}}
+			return []Rule{{Affected: affected, Op: "unknown", Raw: truncateRunes(v.Version+" < "+end, 100)}}
 		}
 		start, startIncl = v.Version, true
 	}
@@ -510,8 +510,20 @@ func lessThanRules(v nvdVersion, affected bool) []Rule {
 	}}
 }
 
+// cleanRule removes control characters before a version rule reaches the JSONB
+// product index. appendRule is the single entry point for every rule shape.
+func cleanRule(r Rule) Rule {
+	r.Op = cleanText(r.Op)
+	r.Version = cleanText(r.Version)
+	r.Start = cleanText(r.Start)
+	r.End = cleanText(r.End)
+	r.Raw = cleanText(r.Raw)
+	return r
+}
+
 // appendRule 把一条规则并进它所属的约束组（厂商键 + 产品键 + CPE 前缀都相同的那一组），已有的不重复加。
 func appendRule(out []Constraint, c Constraint, rule Rule) []Constraint {
+	rule = cleanRule(rule)
 	for i := range out {
 		if out[i].Source == c.Source && out[i].VendorKey == c.VendorKey && out[i].ProductKey == c.ProductKey && out[i].CPEURI == c.CPEURI {
 			if !slices.Contains(out[i].Rules, rule) {

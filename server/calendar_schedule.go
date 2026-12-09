@@ -146,7 +146,11 @@ func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Ti
 		w.active = false
 		w.key = item.LastWindowKey
 	}
-	if item.LastWindowKey == "manual" && !w.active {
+	// A manual run only keeps the plan open while a future window could still
+	// arrive. Once the plan's last window has passed (w.complete), forcing it
+	// active would pin the status at "running" forever and keep the attached
+	// tasks out of the calendar's pause forever.
+	if item.LastWindowKey == "manual" && !w.active && !w.complete {
 		w.active = true
 		w.key = "manual"
 		w.complete = false
@@ -157,6 +161,9 @@ func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Ti
 // taskManualScheduleEnd allows only the selected task to run until the next
 // enabled calendar's end. The normal union of windows still governs overlapping
 // plans after that boundary. Open-ended or disabled plans impose no deadline.
+// A plan whose window has already ended (an expired one-shot) must not hand out
+// an unbounded override: doing so leaves schedule_manual_until at 9999 and the
+// calendar can never pause the task again, even though the plan reads completed.
 func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time, error) {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
@@ -167,23 +174,53 @@ func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time
 		return nil, err
 	}
 	var until *time.Time
+	// A plan whose window is already over (an expired one-shot, or a completed
+	// plan) must not hand out an unbounded override — that leaves
+	// schedule_manual_until at 9999 and the calendar can never pause the task
+	// again. But it must not shorten a deadline either: when the same task also
+	// sits on a plan whose window is still ahead, the min-union would be dragged
+	// down to "now" and the task would be paused again within seconds. Such a
+	// plan therefore contributes no boundary at all; only when no attached plan
+	// yields a future end does the deadline collapse to now.
+	expired := false
 	for _, item := range items {
 		for _, boundID := range item.TaskIDs {
 			if boundID != id {
 				continue
 			}
-			if until == nil {
+			if !item.Enabled {
+				// A disabled plan governs nothing, so it cannot shorten a deadline
+				// either; an attached-but-unconstrained task stays unbounded.
 				unbounded := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
-				until = &unbounded
+				if until == nil || unbounded.Before(*until) {
+					until = &unbounded
+				}
+				break
 			}
-			if item.Enabled && item.Status != "completed" {
-				w := evaluateScheduleWindow(item, now)
-				if w.nextEnd != nil && w.nextEnd.After(now) && w.nextEnd.Before(*until) {
+			w := evaluateScheduleWindow(item, now)
+			switch {
+			case w.nextEnd != nil && w.nextEnd.After(now):
+				if until == nil || w.nextEnd.Before(*until) {
 					until = w.nextEnd
+				}
+			case w.nextEnd != nil || item.Status == "completed":
+				// Window already over (or the plan is done): no future boundary.
+				// A completed plan that still has a future window is caught by the
+				// first case above and contributes nextEnd, so keep this ordering.
+				expired = true
+			default:
+				// Open-ended plan: there is no boundary to stop the manual run.
+				unbounded := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+				if until == nil || unbounded.Before(*until) {
+					until = &unbounded
 				}
 			}
 			break
 		}
+	}
+	if until == nil && expired {
+		expires := now
+		until = &expires
 	}
 	return until, nil
 }
@@ -210,7 +247,10 @@ func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, 
 			attached = true
 			if item.Enabled && item.Status != "completed" {
 				w := evaluateScheduleWindow(item, now)
-				open = open || w.active || item.LastWindowKey == "manual"
+				// Same rule as evaluateRuntimeScheduleWindow: a stale "manual" key on a
+				// plan whose window is already over must not look open, or a proxy
+				// reconnect would revive the task only for the next tick to pause it.
+				open = open || w.active || (item.LastWindowKey == "manual" && !w.complete)
 			}
 			break
 		}
@@ -272,6 +312,9 @@ func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
 	for _, item := range items {
 		w := windows[item.ID]
 		errors := []string{}
+		if w.active {
+			sc.s.applyScheduleProxyToTasks(item)
+		}
 		for _, id := range item.TaskIDs {
 			if seen[id] {
 				continue

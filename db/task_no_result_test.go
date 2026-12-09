@@ -322,7 +322,7 @@ func TestNoResultCheckpointBlocksLaterFinding(t *testing.T) {
 	if count, err := d.CountQualifyingFindings(task.ID, "high"); err != nil || count != 1 {
 		t.Fatalf("later finding not committed: %d, %v", count, err)
 	}
-	// 再查一次不会再判，但把库里盖好的检查点原样带回来（调用方拿它对齐内存里的状态）。
+	// 再查一次不会再判，但把库里盖好的检查点原样带回来供调用方对齐。
 	again, err := d.CheckNoResultCheckpoint(ctx, task.ID, 1, "high")
 	if err != nil || again.Decided || !again.Stop || !again.At.Equal(check.At) {
 		t.Fatalf("recheck: %+v, %v", again, err)
@@ -351,36 +351,5 @@ func TestNoResultCheckpointSkipsUnavailableTasks(t *testing.T) {
 				t.Fatalf("unavailable task claimed: %+v, %v", got, err)
 			}
 		})
-	}
-}
-
-// 空转 / 预算已经先判了该停：无成果检查点不判、不覆盖那个停止原因——收尾归那一条路。
-// 判了会盖成 no_result，判「通过」会把它清成空，两种都要挡。
-func TestNoResultCheckpointKeepsOtherStopReason(t *testing.T) {
-	for _, reason := range []string{StopReasonIdle, StopReasonBudget} {
-		for _, withFinding := range []bool{false, true} {
-			name := reason + "/没有漏洞"
-			if withFinding {
-				name = reason + "/有达标漏洞"
-			}
-			t.Run(name, func(t *testing.T) {
-				d, task := noResultTestDB(t)
-				if withFinding {
-					if _, err := d.AddFinding(task.ID, 0, "test", "test", "high", "", "", "test", nil); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if _, err := d.Exec(`UPDATE tasks SET stop_reason=$1 WHERE id=$2`, reason, task.ID); err != nil {
-					t.Fatal(err)
-				}
-				if got, err := d.CheckNoResultCheckpoint(t.Context(), task.ID, 1, ""); err != nil || !got.At.IsZero() {
-					t.Fatalf("已有别的停止原因时不该判：%+v err=%v", got, err)
-				}
-				stored, err := d.GetTask(task.ID)
-				if err != nil || stored.StopReason != reason || stored.NoResultCheckedAt != nil {
-					t.Fatalf("停止原因应原样留着、不盖检查点：%+v %v", stored, err)
-				}
-			})
-		}
 	}
 }

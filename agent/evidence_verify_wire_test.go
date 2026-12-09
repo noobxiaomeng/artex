@@ -228,7 +228,7 @@ func TestReportFindingEvidenceVerify(t *testing.T) {
 		{"block：一个都没找到——入库前打回", EvidenceVerifyBlock, ledgerWith("GET " + evPath + " 200\nServer: " + evRealHost), evFake, false, "", 0, nil, "rejected"},
 		{"block：一部分找到——照常入库并附注", EvidenceVerifyBlock, ledgerWith("GET " + evPath + " 200"), evPartial, true, "partial", 1, []string{evFakeHost}, "warned"},
 		{"off：不核对", EvidenceVerifyOff, t.Context(), evFake, true, "", 0, nil, ""},
-		{"block：台账是空的也没绑定流量——无从核对，不打回", EvidenceVerifyBlock, t.Context(), evFake, true, "", 0, nil, ""},
+		{"block：台账是空的也没绑定流量——没有出处可核对，fail-closed 打回", EvidenceVerifyBlock, t.Context(), evFake, false, "", 0, nil, "rejected"},
 		{"没有锚点：不核对", EvidenceVerifyBlock, ledgerWith("anything"), "请求该接口两次，带权限与不带权限的返回相同，属于越权读取。", true, "", 0, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -291,6 +291,65 @@ func TestReportFindingEvidenceVerifyBlockLeavesNothingBehind(t *testing.T) {
 	}
 	if ts.writes.Findings != 0 {
 		t.Fatalf("打回不该计入写回：Findings=%d", ts.writes.Findings)
+	}
+}
+
+// TestCaptureRunSessionBlocksFabricatedEvidence 走真实路径（captureRunSession）：report_finding 自己的
+// 入参里就是 evidence 原文，不能进本 run 的工具 I/O 台账——否则每个锚点必然在台账里找到「出处」
+// （锚点就是 evidence 的子串），verdict 恒为 all，block 档永远打不回，编造的证据还会被时间线与遥测
+// 记成「证据回验 n/n / accepted」。这里模型什么工具都没调，直接上报一条编造的 evidence：
+// block 档应当在入库前打回。
+func TestCaptureRunSessionBlocksFabricatedEvidence(t *testing.T) {
+	ts, gates := evidenceVerifyFixture(t, EvidenceVerifyBlock, nil)
+	fabricated := "GET https://" + evFakePath + " 返回 200，Server: " + evFakeHost + "，匿名可读全部订单"
+	const callID = "call-report-fabricated"
+	turn := 0
+	provider := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
+		turn++
+		events := []llm.StreamEvent{{Type: llm.SETextDelta, Text: "done"}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
+		if turn == 1 {
+			events = []llm.StreamEvent{
+				{Type: llm.SEToolUseStart, ToolID: callID, ToolName: "report_finding"},
+				{Type: llm.SEToolInputJSON, Text: fmt.Sprintf(`{"vulnclass":"IDOR","severity":"high","summary":"订单接口未授权可读","evidence":%q}`, fabricated)},
+				{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+			}
+		}
+		for _, event := range events {
+			if !yield(event, nil) {
+				return
+			}
+		}
+	}}
+	s := agentcore.NewSession(agentcore.Options{Provider: provider, Tools: []tool.CoreTool{ts.addFinding()},
+		PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir(), MaxTurns: 4})
+	defer s.Close()
+	var activities []db.Activity
+	if _, _, err := captureRunSession(t.Context(), s, "report the finding", func(a db.Activity) {
+		activities = append(activities, a)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var result *db.Activity
+	for i := range activities {
+		if activities[i].Kind == "tool_result" && activities[i].ToolUseID == callID {
+			result = &activities[i]
+		}
+	}
+	if result == nil {
+		t.Fatalf("没看到 report_finding 的结果：%+v", activities)
+	}
+	if !result.IsError || !strings.Contains(result.Detail, "证据逐字回验未通过") {
+		t.Fatalf("编造的 evidence 在 block 档应当被打回（自证不算出处），实际：is_error=%v %q", result.IsError, result.Detail)
+	}
+	if ts.writes.Findings != 0 {
+		t.Fatalf("打回不该计入写回：Findings=%d", ts.writes.Findings)
+	}
+	if nodes, err := ts.ts.ListByKind(db.KindFinding, 10); err != nil || len(nodes) != 0 {
+		t.Fatalf("打回后不该留下漏洞节点：nodes=%d err=%v", len(nodes), err)
+	}
+	ev := evidenceGates(gates)
+	if len(ev) != 1 || ev[0].Action != "rejected" || ev[0].Meta["verdict"] != "none" {
+		t.Fatalf("遥测 = %+v, want rejected / none", ev)
 	}
 }
 
@@ -395,7 +454,7 @@ func TestReportFindingHandsEvidenceCheckToTheRecorder(t *testing.T) {
 		{"off：不核对", EvidenceVerifyOff, t.Context(), evPartial, nil},
 		{"手头没有出处：不核对", EvidenceVerifyWarn, t.Context(), evPartial, nil},
 		{"evidence 里没有锚点：不核对", EvidenceVerifyWarn, ledgerWith("anything"),
-			"请求该接口两次，带权限与不带权限的返回相同，属于越权读取。", nil},
+			"curl -s https://x.io/ 请求该接口两次，带权限与不带权限的返回相同，属于越权读取。", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &inputRecorder{}

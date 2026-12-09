@@ -271,6 +271,12 @@ func ScopeSubject(toolName string, input []byte) []byte {
 // 让它们走命令面提取（scopeCommandKeys）：shell_send 的 text 是敲进交互式 shell 的
 // 命令，`ssh db01` / `nmap 10.0.0.0/24` 这类载荷必须按命令判。其它工具原样返回。
 //
+// shell_send 的载荷不止 text：SDK 把 text、回车（submit）、keys、hex 解码、paste 拼成一股
+// 字节流写进同一个终端（shellSendStream，与规则层 decodedMatchValues、路径层
+// guard.commandText 同口径）。只取 text 等于给 hex / keys / paste 留三条等价写法——SRC 档
+// （out_of_scope_action=deny）能被它们绕过。故这里按整股流拼出 command，并把 text/hex/paste
+// 三个键删掉（否则它们会被当自由文本再走一遍）；keys 不是命令键，留着也不参与提取。
+//
 // 只做一次键名重写，不动原 input（guard 的审计与规则链仍用原始入参）。
 func scopeCommandSurface(toolName string, input []byte) []byte {
 	if toolName != "shell_send" || len(input) == 0 {
@@ -280,16 +286,18 @@ func scopeCommandSurface(toolName string, input []byte) []byte {
 	if err := json.Unmarshal(input, &m); err != nil {
 		return input
 	}
-	text, ok := m["text"].(string)
-	if !ok || strings.TrimSpace(text) == "" {
+	stream := shellSendStream(input)
+	if strings.TrimSpace(stream) == "" {
 		return input
 	}
 	out := make(map[string]any, len(m)+1)
 	for k, v := range m {
 		out[k] = v
 	}
-	out["command"] = text
+	out["command"] = stream
 	delete(out, "text")
+	delete(out, "hex")
+	delete(out, "paste")
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

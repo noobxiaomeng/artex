@@ -5,6 +5,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -908,15 +909,53 @@ func sqlUploadsLocalFile(sql string) bool {
 }
 
 func isLoopbackHost(h string) bool {
-	h = strings.TrimSpace(h)
-	if h == "" {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
 		return true
 	}
-	if strings.EqualFold(h, "localhost") {
+	if h == "localhost" || h == "localhost." {
 		return true
 	}
-	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
-		return ip.IsLoopback()
+	h = strings.Trim(h, "[]")
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	// inet_aton 短写：127.1 = 127.0.0.1；0177.0.0.1 = 八进制。尾段宽度 = 8*(4-last)。
+	parts := strings.Split(h, ".")
+	if len(parts) >= 1 && len(parts) <= 4 {
+		nums := make([]uint64, 0, len(parts))
+		valid := true
+		for _, part := range parts {
+			base, value := 10, part
+			if strings.HasPrefix(value, "0x") {
+				base, value = 16, value[2:]
+			} else if len(value) > 1 && strings.HasPrefix(value, "0") {
+				base, value = 8, value[1:]
+			}
+			n, err := strconv.ParseUint(value, base, 32)
+			if err != nil {
+				valid = false
+				break
+			}
+			nums = append(nums, n)
+		}
+		if valid && len(nums) > 0 {
+			last := len(nums) - 1
+			width := 8 * (4 - last)
+			if nums[last] < 1<<width {
+				ok := true
+				for _, n := range nums[:last] {
+					ok = ok && n <= 255
+				}
+				if ok {
+					address := nums[last]
+					for i, n := range nums[:last] {
+						address |= n << (8 * (3 - i))
+					}
+					return address>>24 == 127 || address == 0
+				}
+			}
+		}
 	}
 	return false
 }

@@ -4,12 +4,17 @@ import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
+import { SparklesIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
+
+import { LanguageSwitcher } from "@/components/language-switcher";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { openAnnualReportDialog } from "./annual-report-dialog";
 import { EgressIpNavbar, EgressIpProvider } from "./egress-ip-banner";
 import { LiveClock } from "./live-clock";
 import { AccountSwitcher } from "./sidebar/account-switcher";
@@ -42,6 +47,7 @@ export function MainContent({ children }: { children: ReactNode }) {
 }
 
 function MainContentInner({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const currentUser = useCurrentUser();
   const pathname = usePathname();
   const [version, setVersion] = useState("");
@@ -80,9 +86,21 @@ function MainContentInner({ children }: { children: ReactNode }) {
           <div className="flex shrink-0 items-center gap-2">
             <LiveClock />
             {version && (
-              <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
+              <span className="font-medium text-muted-foreground text-xs tabular-nums">
+                {t("common.version")} · {version}
+              </span>
             )}
+            <button
+              type="button"
+              onClick={openAnnualReportDialog}
+              title={t("annual.topbarTitle")}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-secondary/70 px-2.5 py-1 font-medium text-foreground text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
+            >
+              <SparklesIcon className="size-3 text-amber-500" />
+              <span className="hidden md:inline">{t("annual.topbarButton")}</span>
+            </button>
             <UpdateBadge />
+            <LanguageSwitcher />
             <LayoutControls />
             <ThemeSwitcher />
             <AccountSwitcher users={[currentUser]} />

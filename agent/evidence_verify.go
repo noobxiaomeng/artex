@@ -16,7 +16,7 @@ import (
 
 // 证据逐字回验（路线阶段 4.1）。
 //
-// 现有的证据闸（hasVerifiableEvidence）只用四条正则判 evidence「像不像证据」，挡得住一句话
+// 现有的证据闸（hasVerifiableEvidence）只用三条正则判 evidence「像不像证据」，挡得住一句话
 // 纯断言，挡不住长得像证据的编造。这里补一道能核对的：把 evidence 里的锚点逐个到出处里
 // 做子串查找。三档——off 不核对；warn 只在 report_finding 的返回里附注；block 在入库前打回。
 //
@@ -65,6 +65,11 @@ func EvidenceVerifyModeFromString(v string) EvidenceVerifyMode {
 var EvidenceVerifyModeFn func() EvidenceVerifyMode
 
 const (
+	// evidenceSelfTool 是上报漏洞的工具名。它自己的入参与回显不能进工具 I/O 台账：入参里就是 evidence
+	// 原文（锚点必是其子串），回显里的 evidence_check.missing 也是锚点原文——记进去等于自证，
+	// verdict 恒为 all，block 档永远打不回。
+	evidenceSelfTool = "report_finding"
+
 	// evidenceAnchorCap 是一次上报最多核对的锚点数，再多的不核对。
 	evidenceAnchorCap = 300
 	// evidenceAnchorMinRunes 是锚点的最短长度。再短的要么是通用片段（HTTP/1.1、127.0.0.1、
@@ -188,6 +193,19 @@ func toolOutputLedgerFrom(ctx context.Context) *toolOutputLedger {
 
 // Add 追加一段工具入参或回显原文；超过上限时从最旧的丢起。
 func (l *toolOutputLedger) Add(text string) {
+	l.add(text)
+}
+
+// AddToolIO 追加一个工具的一次入参或回显，跳过上报工具自己（report_finding）的：它的入参里就是
+// evidence 原文，记进台账等于自证（见 evidenceSelfTool）。
+func (l *toolOutputLedger) AddToolIO(tool, text string) {
+	if tool == evidenceSelfTool {
+		return
+	}
+	l.add(text)
+}
+
+func (l *toolOutputLedger) add(text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
@@ -209,15 +227,23 @@ func (l *toolOutputLedger) Add(text string) {
 }
 
 // addMessages 把对话里已有的工具入参与回显补进台账：续跑的会话带着上一段的对话，模型
-// 上下文里有的工具 I/O 也算它见过的。
+// 上下文里有的工具 I/O 也算它见过的。上报工具自己（report_finding）的不算。
 func (l *toolOutputLedger) addMessages(messages []llm.Message) {
+	toolNames := map[string]string{} // tool_use id → name，回显按它认是不是上报工具自己
+	for _, message := range messages {
+		for _, block := range message.Content {
+			if block.Type == llm.BlockToolUse {
+				toolNames[block.ID] = block.Name
+			}
+		}
+	}
 	for _, message := range messages {
 		for _, block := range message.Content {
 			switch block.Type {
 			case llm.BlockToolUse:
-				l.Add(string(block.Input))
+				l.AddToolIO(block.Name, string(block.Input))
 			case llm.BlockToolResult:
-				l.Add(blocksText(block.Content))
+				l.AddToolIO(toolNames[block.ToolUseID], blocksText(block.Content))
 			}
 		}
 	}
@@ -311,16 +337,32 @@ type evidenceVerifyOutcome struct {
 }
 
 // checkEvidence 按档位把 evidence 里的锚点逐个到出处里找：本 run 的工具 I/O 台账（ctx 上）
-// 与本次要绑定的流量原文。
+// 与本次要绑定的流量原文。上报工具自己（report_finding）的 I/O 不进台账——它的入参里就是
+// evidence 原文，算作出处等于自证。
+//
+// block 档在没有出处可核对时 fail-closed：锚点一个都核不了就不算核实过，一律打回（warn / off
+// 照旧不核对——它们本来就不阻断，没有「漏放」的风险）。
 func (t *ToolSet) checkEvidence(ctx context.Context, evidenceText string, refs []db.TrafficRef) evidenceVerifyOutcome {
 	if EvidenceVerifyModeFn == nil {
 		return evidenceVerifyOutcome{}
 	}
 	mode := EvidenceVerifyModeFn()
 	anchors := evidenceAnchors(evidenceText)
-	ledger := toolOutputLedgerFrom(ctx)
-	if mode == EvidenceVerifyOff || len(anchors) == 0 || (ledger.count() == 0 && len(refs) == 0) {
+	if mode == EvidenceVerifyOff || len(anchors) == 0 {
 		return evidenceVerifyOutcome{}
+	}
+	ledger := toolOutputLedgerFrom(ctx)
+	// 没有出处可核对：block 档 fail-closed（每个锚点都算没找到），其余档位不核对。
+	unverifiable := func() evidenceVerifyOutcome {
+		if mode != EvidenceVerifyBlock {
+			return evidenceVerifyOutcome{}
+		}
+		outcome := evidenceVerifyOutcome{mode: mode}
+		outcome.check = checkAnchors(anchors, func(string) bool { return false })
+		return outcome
+	}
+	if ledger.count() == 0 && len(refs) == 0 {
+		return unverifiable()
 	}
 	outcome := evidenceVerifyOutcome{mode: mode}
 	contains := ledger.has
@@ -328,6 +370,10 @@ func (t *ToolSet) checkEvidence(ctx context.Context, evidenceText string, refs [
 		var traffic []string
 		traffic, outcome.trafficErr = t.boundTrafficText(ctx, refs)
 		if ledger.count() == 0 && len(traffic) == 0 {
+			if outcome.trafficErr == nil {
+				return unverifiable()
+			}
+			// 流量读不出来：无从排除锚点在流量里，block 档也不打回（不冤枉真漏洞）。
 			return evidenceVerifyOutcome{}
 		}
 		contains = func(anchor string) bool {
@@ -339,15 +385,25 @@ func (t *ToolSet) checkEvidence(ctx context.Context, evidenceText string, refs [
 	return outcome
 }
 
+// boundTrafficTextCap 是一次证据回验最多读多少字节的绑定流量原文。超过就停：继续读只会
+// 让单次 report_finding 的堆占用随引用条数与正文大小一起涨，而回验本身只是子串查找。
+// 变量形式只为用例能调小预算。
+var boundTrafficTextCap = 8 << 20
+
 // boundTrafficText 读出本次要绑定的流量原文（请求 / 响应的头与正文）。读不出来时返回错误：
-// 调用方据此不把「没找到」当成「不存在」。
+// 调用方据此不把「没找到」当成「不存在」。超过总字节预算时也返回错误并停止读取。
 func (t *ToolSet) boundTrafficText(ctx context.Context, refs []db.TrafficRef) ([]string, error) {
 	reader, ok := t.findingRecorder.(EvidenceTextReader)
 	if !ok {
 		return nil, errors.New("证据存储不支持读取流量原文")
 	}
 	texts := []string{}
+	budget := boundTrafficTextCap
 	err := reader.EvidenceText(ctx, refs, func(text string) error {
+		if budget < len(text) {
+			return fmt.Errorf("绑定流量原文超过 %d 字节预算，已停止读取", boundTrafficTextCap)
+		}
+		budget -= len(text)
 		texts = append(texts, text)
 		return nil
 	})

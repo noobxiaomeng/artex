@@ -948,4 +948,25 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			"改这三个常量中的任意一个都要同步检查另外两个",
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
 	}
+	// 上面那条只乘了两个常量。真正决定最坏耗时的是渠道自己的 deadline：邮件渠道的 SMTP
+	// 会话如果不受 sendCtx 约束，单次最坏是 10s 建连 + 45s 会话 = 55s > 30s，5 条串行
+	// 275s > 180s 租约。这里按 email 渠道真实的最坏耗时再算一遍：投递引擎给的 sendCtx
+	// 有 notifySendTimeout 的 deadline，EmailSessionBudget 报的就是它会用掉的时长。
+	//
+	// 分工说明：这一段是**预算断言**——钉住「条数 × 单次预算 < 租约」这组常量的关系，
+	// 顺带防常量漂移（改 emailSessionTimeout / notifySendTimeout 会在这里报）。它挡不住
+	// 「email 的 Send 其实不看 ctx」这种实现回归：EmailSessionBudget 只是按 ctx 的 deadline
+	// 算数，ctx 是 30s 时它必然 ≤ 30s。真实 deadline 由 notify/email_test.go 的
+	// TestEmailSendHonorsContextDeadline 挡（对端不发 greeting，ctx 一到就返回）。
+	ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
+	defer cancel()
+	emailWorst := notify.EmailSessionBudget(ctx)
+	if emailWorst > notifySendTimeout {
+		t.Fatalf("邮件渠道单次投递最坏耗时 %v 超过了 sendCtx 的 %v——SMTP 会话没有受 ctx 约束",
+			emailWorst, notifySendTimeout)
+	}
+	if worstEmail := time.Duration(notifyMaxSendsPerChannelPerTick) * emailWorst; worstEmail >= notifyLease {
+		t.Fatalf("邮件渠道单渠道一轮最坏耗时 %v（%d 条 × %v）不应达到或超过租约 %v",
+			worstEmail, notifyMaxSendsPerChannelPerTick, emailWorst, notifyLease)
+	}
 }

@@ -86,6 +86,31 @@ func TestProfilePathGateInertWithoutSource(t *testing.T) {
 	}
 }
 
+// TestNormalizePathPOSIX 钉住 Linux 部署的绝对路径：不得再归一成空串，否则
+// 被禁技能目录与 MCP 脚本的文件级保护在 VPS 上整层失效。
+func TestNormalizePathPOSIX(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{in: "/opt/artex/skills/clown-src/SKILL.md", want: "/opt/artex/skills/clown-src/SKILL.md"},
+		{in: "/opt/artex/skills/./clown-src/SKILL.md", want: "/opt/artex/skills/clown-src/SKILL.md"},
+		{in: "/opt/artex/skills/x/../clown-src/SKILL.md", want: "/opt/artex/skills/clown-src/SKILL.md"},
+		{in: "/", want: "/"},
+	}
+	for _, tc := range cases {
+		if got := NormalizePath(tc.in); got != tc.want {
+			t.Errorf("NormalizePath(%q)=%q，期望 %q", tc.in, got, tc.want)
+		}
+	}
+	if !PathUnder("/opt/artex/skills/clown-src", "/opt/artex/skills/clown-src/SKILL.md") {
+		t.Fatal("POSIX 的禁用目录应盖住其中的文件")
+	}
+	if PathUnder("/opt/artex/skills/clown-src", "/opt/artex/skills/clown-src-evil/SKILL.md") {
+		t.Fatal("POSIX 的路径比较不能把同前缀的兄弟目录算进去")
+	}
+	if !PathAncestorOf("/opt/artex/skills/clown-src", "/opt/artex/skills") {
+		t.Fatal("POSIX 的目录祖先应被识别")
+	}
+}
+
 // TestProfilePathGateBlocksDisabledSkillPath 表驱动覆盖判定规则第 1、2、3 条：
 // 各种路径写法（反斜杠、正斜杠、大小写、Git Bash、引号、..、夹在括号里）与五个文件工具的入参。
 func TestProfilePathGateBlocksDisabledSkillPath(t *testing.T) {
@@ -135,6 +160,8 @@ func TestProfilePathGateBlocksDisabledSkillPath(t *testing.T) {
 		// shell_send 的另外两路载荷（paste 与逐字节 hex）与 text 同判。
 		{"shell_send paste", "shell_send", `{"session_id":"s1","paste":"cat /e/ARTEX/skills/fofa-src/SKILL.md"}`},
 		{"shell_send hex", "shell_send", `{"session_id":"s1","hex":[` + hexJSON("cat /e/ARTEX/skills/fofa-src/SKILL.md") + `]}`},
+		// keys 也是写进终端的那一股：space 是真实分隔符，把 text 与 hex 连成一条命令。
+		{"shell_send keys space 拼出路径", "shell_send", `{"session_id":"s1","text":"cat","keys":["space"],"hex":[` + hexJSON("/e/ARTEX/skills/fofa-src/SKILL.md") + `]}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b, msg := callPath(t, g, context.Background(), tt.tool, tt.input)
@@ -289,6 +316,25 @@ func TestProfilePathGateBlocksDriveRelative(t *testing.T) {
 				t.Errorf("理由应点名被禁技能，got %q", msg)
 			}
 		})
+	}
+}
+
+// TestCommandTextJoinsShellSendKeys 钉住 commandText 按 SDK 的顺序把 keys 解成字节拼进去
+// （text → submit → keys → hex → paste）。namedKeys 的 space / tab / enter 是真实分隔符：
+// 不拼 keys 时 `text:"cat"` + `keys:["space"]` + hex 在终端里本来是 `cat /etc/shadow`，
+// 抽出来的命令文本却成了 `cat/etc/shadow`，与真实执行的那一条不是一回事。
+func TestCommandTextJoinsShellSendKeys(t *testing.T) {
+	in := []byte(`{"session_id":"s1","text":"cat","keys":["space"],"hex":[` + hexJSON("/etc/shadow") + `]}`)
+	got := commandText("shell_send", in)
+	if !strings.HasPrefix(got, "cat ") || !strings.Contains(got, "/etc/shadow") {
+		t.Fatalf("keys 的 space 应拼成真实分隔符，实际 %q", got)
+	}
+	// tab 与 enter 同样解成真实字节；ctrl+字母与未知按键（SDK 报错不发）不产生字符。
+	if got := commandText("shell_send", []byte(`{"text":"a","keys":["tab"],"hex":["62"]}`)); !strings.Contains(got, "a\t") {
+		t.Fatalf("keys 的 tab 应拼成制表符，实际 %q", got)
+	}
+	if got := commandText("shell_send", []byte(`{"text":"a","keys":["nonsense"],"hex":["62"]}`)); strings.Contains(got, "nonsense") {
+		t.Fatalf("未知按键不该拼进去，实际 %q", got)
 	}
 }
 

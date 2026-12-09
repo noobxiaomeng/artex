@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -273,3 +274,94 @@ func TestSyncStateRoundTrip(t *testing.T) {
 		t.Fatalf("列表应当按源名排序、两行：%+v %v", all, err)
 	}
 }
+
+// TestUpsertCVEsSkipsRejectedRecord：一页里有一条被 PostgreSQL 确定性拒收的记录（这里用
+// NUL 字符——text 列存不了，SQLSTATE 22021）时，其余记录照常落库，坏的那条只记日志跳过，
+// 不让整页回滚。否则同步层每轮都从同一个 startIndex 重试、每轮同样失败，NVD 同步永远
+// 完不成（见 server/vulnintel_sync.go 的 pullWindow）。
+func TestUpsertCVEsSkipsRejectedRecord(t *testing.T) {
+	d := vulnintelTestDB(t)
+	ctx := t.Context()
+
+	good1 := viRecord("CVE-2024-0011", "good one", "nginx")
+	bad := viRecord("CVE-2024-0012", "bad\x00summary")
+	good2 := viRecord("CVE-2024-0013", "good two")
+
+	ids, err := d.UpsertCVEs(ctx, []vulnintel.Record{good1, bad, good2})
+	if err != nil {
+		t.Fatalf("坏记录应被跳过而不是让整页失败：%v", err)
+	}
+	if !slices.Equal(ids, []string{"CVE-2024-0011", "CVE-2024-0013"}) {
+		t.Fatalf("新插入的编号 = %v, want [CVE-2024-0011 CVE-2024-0013]", ids)
+	}
+	for _, id := range []string{"CVE-2024-0011", "CVE-2024-0013"} {
+		if got, err := d.GetCVE(ctx, id); err != nil || got == nil {
+			t.Fatalf("%s 应当已落库：%v %v", id, got, err)
+		}
+	}
+	if got, err := d.GetCVE(ctx, "CVE-2024-0012"); err != nil || got != nil {
+		t.Fatalf("被拒的那条不该在库里：%v %v", got, err)
+	}
+	// 好记录的产品索引要跟着写进去（保存点回滚不能把同事务里别的工作一起带走）。
+	if keys := viProductKeys(t, d, "CVE-2024-0011"); !slices.Equal(keys, []string{"nginx"}) {
+		t.Fatalf("产品索引 = %v, want [nginx]", keys)
+	}
+}
+
+// TestUpsertCVEsIndexesNormalizedVersionConstraints：NVD 响应里版本约束掺了 NUL（configurations
+// 的区间上下沿、affected 的 lessThan / 版本串）时，归一 → 落库整条路都要走得通。约束写进
+// cve_products.ranges（jsonb 列），json.Marshal 把 NUL 编成 \u0000 转义、jsonb 明确拒收
+// （SQLSTATE 22P05）；那一句 INSERT 在逐条保存点**之外**，失败会让整页回滚、同步层每轮从同一
+// startIndex 重试，NVD 同步永远完不成。所以归一阶段必须把约束里的控制字符清掉。
+func TestUpsertCVEsIndexesNormalizedVersionConstraints(t *testing.T) {
+	d := vulnintelTestDB(t)
+	ctx := t.Context()
+
+	page, err := vulnintel.NormalizeNVD([]byte(nvdHostileVersionConstraints))
+	if err != nil {
+		t.Fatalf("NormalizeNVD: %v", err)
+	}
+	if len(page.Records) != 1 {
+		t.Fatalf("Records = %d, want 1", len(page.Records))
+	}
+	if _, err := d.UpsertCVEs(ctx, page.Records); err != nil {
+		t.Fatalf("版本约束里的控制字符不该让整页失败：%v", err)
+	}
+	got, err := d.GetCVE(ctx, "CVE-2024-8888")
+	if err != nil || got == nil {
+		t.Fatalf("GetCVE: %v %v", got, err)
+	}
+	if len(got.Constraints) == 0 {
+		t.Fatal("产品索引应当写进去了（约束读不回来）")
+	}
+	var sawRange bool
+	for _, c := range got.Constraints {
+		for _, r := range c.Rules {
+			if r.Op == "range" && strings.Contains(r.Start, "1.2") && strings.Contains(r.End, "4.5") {
+				sawRange = true
+			}
+			if strings.ContainsRune(r.Start, 0) || strings.ContainsRune(r.End, 0) || strings.ContainsRune(r.Raw, 0) {
+				t.Fatalf("约束里还留着 NUL：%+v", r)
+			}
+		}
+	}
+	if !sawRange {
+		t.Fatalf("区间约束没读回来：%+v", got.Constraints)
+	}
+}
+
+// nvdHostileVersionConstraints 是一页版本约束里带 NUL 的 NVD 响应（与 vulnintel 包的
+// nvdHostileVersions 同一形态；这里要的是整条「归一 → 落库」路径）。
+const nvdHostileVersionConstraints = `{"totalResults": 1, "resultsPerPage": 1, "startIndex": 0, "vulnerabilities": [{"cve": {
+  "id": "CVE-2024-8888",
+  "published": "2024-05-01T00:00:00.000", "lastModified": "2024-05-02T00:00:00.000",
+  "vulnStatus": "Analyzed",
+  "descriptions": [{"lang": "en", "value": "version constraints carry control chars"}],
+  "configurations": [{"nodes": [{"cpeMatch": [{"vulnerable": true,
+    "criteria": "cpe:2.3:a:acme:widget:*:*:*:*:*:*:*:*",
+    "versionStartIncluding": "1.2\u00003", "versionEndExcluding": "4.5\u0001"}]}]}],
+  "affected": [{"affectedData": [{"vendor": "acme", "product": "gadget", "versions": [
+    {"version": "0", "status": "affected", "lessThan": "9.9\u0000z"},
+    {"version": "2.0\u0000a", "status": "affected"}
+  ]}]}]
+}}]}`

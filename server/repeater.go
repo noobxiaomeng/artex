@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/httpidentity"
 )
 
 const (
@@ -174,6 +175,13 @@ func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.URL = target.requestURL()
+	// Apply the configured operator identity before the user's raw headers:
+	// an explicit User-Agent in the editor must always take precedence.
+	if ua := currentProbeUserAgent(); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	} else {
+		httpidentity.Apply(req)
+	}
 	for key, value := range in.Headers {
 		name := strings.TrimSpace(key)
 		if name == "" {
@@ -213,8 +221,7 @@ func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 		tr.Protocols.SetUnencryptedHTTP2(in.HTTPVersion == "HTTP/2.0" && strings.EqualFold(target.origin.Scheme, "http"))
 	}
 	if target.needsOpaque && strings.EqualFold(req.URL.Scheme, "http") {
-		// 明文 HTTP 经 HTTP 代理时走「代理形式的绝对 URI」：把原始请求目标拼回去，
-		// 不让 net/http 把 Opaque 当成不带主机名的目标。
+		// 明文 HTTP 经 HTTP 代理时走「代理形式的绝对 URI」：保留原始请求目标。
 		if tr, ok := transport.(*http.Transport); ok && tr.Proxy != nil {
 			if proxyURL, perr := tr.Proxy(req); perr == nil && proxyURL != nil &&
 				(strings.EqualFold(proxyURL.Scheme, "http") || strings.EqualFold(proxyURL.Scheme, "https")) {
@@ -287,10 +294,7 @@ var errRepeaterSpaceInURL = errors.New("space in URL")
 
 // repeaterTargetURL 是 Repeater 的发送目标：origin 与 parsed 交给 net/http 用，
 // rawPath / rawQuery 是用户原样写的请求目标。
-//
-// 按 RuoJi6 上游 #163（提交 bedc8721b4）移植。Repeater 的本分是把用户写的请求原样发出去；
-// net/url 的 Parse 会把路径里的 `'`、`"`、`<`、`>`、`\`、`../`、`%2e` 百分号编码或折叠，
-// 请求行到了线上就变了样。这里只校验协议与主机，路径和查询原样保留。
+// 仅校验协议与主机，路径和查询原样保留。
 type repeaterTargetURL struct {
 	origin      *url.URL
 	parsed      *url.URL
@@ -315,17 +319,17 @@ func (t *repeaterTargetURL) requestURL() *url.URL {
 	return &u
 }
 
-// parseRepeaterURL 校验协议与主机，同时原样保留请求目标（路径与查询）。普通目标的 Opaque
-// 留空，net/http 照常处理代理、重定向与 HTTP/2；只有当 rawPath 里有 net/url 会编码或拒绝的
-// 字符时才启用 Opaque。
+// parseRepeaterURL validates the scheme and authority while preserving the raw
+// request-target (path and query). Normal targets keep Opaque empty so net/http
+// handles proxies, redirects and HTTP/2 natively; Opaque is only engaged when
+// rawPath contains characters that net/url would percent-encode or reject.
 func parseRepeaterURL(rawURL string) (*repeaterTargetURL, error) {
 	for i := range len(rawURL) {
 		if rawURL[i] < 0x20 || rawURL[i] == 0x7f {
 			return nil, errors.New("control character in URL")
 		}
 	}
-	// 空格会拆散请求行（"GET /a b HTTP/1.1"），经代理时各层对它的解析可能不一致。
-	// 原样发送是为了保住 ' " \ < > 这类会被 net/url 改写的字符，空格不在其中；要空格写 %20。
+	// 空格会拆散请求行，需要显式写成 %20。
 	if strings.ContainsRune(rawURL, ' ') {
 		return nil, errRepeaterSpaceInURL
 	}
@@ -416,11 +420,11 @@ func (s *Server) repeaterTransport(useRecordingProxy, insecure bool) http.RoundT
 	var transport *http.Transport
 	proxied := false
 	if useRecordingProxy && s != nil && s.m != nil {
-		transport = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+		transport, _ = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 		proxied = transport != nil
 	}
 	if transport == nil && s != nil && s.m != nil && strings.TrimSpace(s.m.GlobalProxy()) != "" {
-		transport = s.httpProxyTransport(httpExec{Proxy: s.m.GlobalProxy()})
+		transport, _ = s.httpProxyTransport(httpExec{Proxy: s.m.GlobalProxy()})
 		proxied = transport != nil
 	}
 	if transport == nil {

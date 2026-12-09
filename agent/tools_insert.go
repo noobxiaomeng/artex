@@ -342,7 +342,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						raw, _ := json.Marshal(auth)
 						input := db.IntelligenceInput{Kind: "credential", Title: fmt.Sprintf("服务 #%d 的认证信息", id), Content: string(raw), Evidence: fmt.Sprintf("insert_assets 上报，服务资产 #%d，来源意图 #%d", id, t.ownerNode), Confidence: "observed", Status: "unverified", AssetIDs: []int64{id}}
 						if _, err := t.saveIntelligence(ctx, 0, input); err != nil {
-							errs = append(errs, errEntry{Index: i, Error: "资产已保存，凭据情报未保存：" + err.Error()})
+							errs = append(errs, errEntry{Index: i, Error: "资产已保存，凭据情报未保存：" + intelligenceStoreErrorText("写入", err)})
 						}
 					}
 				}

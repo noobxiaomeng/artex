@@ -13,7 +13,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { BOX_META, BOX_ORDER, CATEGORY_META, CATEGORY_ORDER } from "@/lib/engagement-meta";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
+import { BOX_ORDER, CATEGORY_ORDER } from "@/lib/engagement-meta";
 import type { EngagementCategory, EngagementMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -29,7 +30,7 @@ function modeMatches(mode: EngagementMode, query: string): boolean {
   );
 }
 
-function ModeCard({ mode }: { mode: EngagementMode }) {
+function ModeCard({ mode, ui }: { mode: EngagementMode; ui: UITranslate }) {
   const gates = mode.stages.reduce((sum, stage) => sum + stage.gates.length, 0);
   return (
     <Link
@@ -61,33 +62,33 @@ function ModeCard({ mode }: { mode: EngagementMode }) {
         </CardContent>
         <CardFooter className="mt-auto flex items-center gap-2 border-t px-4 py-2.5 text-[11px] text-muted-foreground">
           <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-            {mode.stages.length} 阶段
+            {mode.stages.length} {ui("engagement.stages")}
           </Badge>
           <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-            {gates} 闸门
+            {gates} {ui("engagement.gates")}
           </Badge>
           <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-            {mode.evolutions.length} 演进
+            {mode.evolutions.length} {ui("engagement.evolutionShort")}
           </Badge>
-          <span className="ml-auto">内置模板</span>
+          <span className="ml-auto">{ui("engagement.builtin")}</span>
         </CardFooter>
       </Card>
     </Link>
   );
 }
 
-function ModeGrid({ modes }: { modes: EngagementMode[] }) {
+function ModeGrid({ modes, ui }: { modes: EngagementMode[]; ui: UITranslate }) {
   if (modes.length === 0) {
     return (
       <div className="flex items-center justify-center rounded-lg border border-dashed py-16 text-sm text-muted-foreground">
-        没有匹配的模式。
+        {ui("engagement.noMatches")}
       </div>
     );
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {modes.map((mode) => (
-        <ModeCard key={mode.key} mode={mode} />
+        <ModeCard key={mode.key} mode={mode} ui={ui} />
       ))}
     </div>
   );
@@ -98,6 +99,7 @@ function ModeGrid({ modes }: { modes: EngagementMode[] }) {
  * 点进去看阶段、闸门、演进规则与作战简报，或带着模式去新建任务。
  */
 export default function ModesPage() {
+  const { ui } = useUITranslation();
   const { modes, loaded } = useEngagementModes();
   const [category, setCategory] = React.useState<CategoryFilter>("all");
   const [query, setQuery] = React.useState("");
@@ -119,25 +121,23 @@ export default function ModesPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">作战模式</h1>
-          <p className="text-sm text-muted-foreground">
-            为不同场景选一套打法：模式决定阶段路线、闸门与硬约束，盒型随证据演进（黑盒 → 灰盒 → 白加黑 → 白盒）。
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight">{ui("engagement.title")}</h1>
+          <p className="text-sm text-muted-foreground">{ui("engagement.description")}</p>
         </div>
         <Button asChild size="sm">
           <Link href="/function/tasks">
             <PlusIcon data-icon="inline-start" />
-            新建作战任务
+            {ui("engagement.newTask")}
           </Link>
         </Button>
       </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {[
-          { label: "内置模式", value: modes.length, icon: WorkflowIcon },
-          { label: "阶段", value: stats.stages, icon: SparklesIcon },
-          { label: "闸门", value: stats.gates, icon: InfoIcon },
-          { label: "演进规则", value: stats.evolutions, icon: ArrowRightIcon },
+          { label: ui("engagement.builtinModes"), value: modes.length, icon: WorkflowIcon },
+          { label: ui("engagement.stages"), value: stats.stages, icon: SparklesIcon },
+          { label: ui("engagement.gates"), value: stats.gates, icon: InfoIcon },
+          { label: ui("engagement.evolutions"), value: stats.evolutions, icon: ArrowRightIcon },
         ].map((item) => (
           <Card key={item.label} className="py-0">
             <CardContent className="flex items-center gap-2.5 px-3.5 py-3">
@@ -156,7 +156,7 @@ export default function ModesPage() {
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-1 rounded-lg border p-1">
           {CATEGORY_FILTERS.map((item) => {
-            const label = item === "all" ? "全部" : CATEGORY_META[item].label;
+            const label = item === "all" ? ui("engagement.all") : ui(`engagement.category.${item}`);
             const active = category === item;
             return (
               <button
@@ -178,9 +178,9 @@ export default function ModesPage() {
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索模式 / 场景 / 关键词"
+            placeholder={ui("engagement.search")}
             className="pl-8"
-            aria-label="搜索作战模式"
+            aria-label={ui("engagement.searchLabel")}
           />
         </div>
         <span className="text-xs tabular-nums text-muted-foreground">
@@ -190,21 +190,19 @@ export default function ModesPage() {
 
       {!loaded ? (
         <div className="flex items-center justify-center gap-2 rounded-lg border border-dashed py-16 text-sm text-muted-foreground">
-          <Loader2Icon className="size-4 animate-spin" /> 加载模式定义…
+          <Loader2Icon className="size-4 animate-spin" /> {ui("engagement.loading")}
         </div>
       ) : (
-        <ModeGrid modes={visible} />
+        <ModeGrid modes={visible} ui={ui} />
       )}
 
       <Card className="py-0">
         <CardHeader className="px-4 pt-4">
           <CardTitle className="flex items-center gap-2 text-sm">
             <InfoIcon className="size-4 text-muted-foreground" />
-            盒型演进：从纯黑盒到白加黑
+            {ui("engagement.boxTitle")}
           </CardTitle>
-          <CardDescription>
-            盒型是「手上有什么信息」：信息越多，验证越准。任务详情的「作战」页签里可以采纳演进。
-          </CardDescription>
+          <CardDescription>{ui("engagement.boxDescription")}</CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3 px-4 py-3 sm:grid-cols-2 xl:grid-cols-4">
           {BOX_ORDER.map((box, index) => (
@@ -213,13 +211,13 @@ export default function ModesPage() {
                 <span className="text-[11px] tabular-nums text-muted-foreground">{index + 1}</span>
                 <BoxBadge box={box} />
               </div>
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{BOX_META[box].description}</p>
+              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{ui(`engagement.box.${box}Description`)}</p>
             </div>
           ))}
         </CardContent>
         <CardFooter className="border-t px-4 py-2.5 text-xs text-muted-foreground">
-          典型链路：纯黑盒打点 → 拿到 shell / 发现 .git 泄露 / 指纹命中开源框架 →{" "}
-          <span className="text-foreground">转入白加黑（源码定位 + 线上验证）</span>
+          {ui("engagement.chain")}{" "}
+          <span className="text-foreground">{ui("engagement.toHybrid")}</span>
         </CardFooter>
       </Card>
     </div>

@@ -26,6 +26,7 @@ import {
   vulnIntelSsvcText,
   vulnIntelTimeText,
 } from "@/lib/vulnintel-meta";
+import { UIText } from "@/i18n/ui-text";
 
 const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/;
 
@@ -73,7 +74,7 @@ function AffectedRanges({ ranges, products }: { ranges: VulnIntelProductRange[];
       </span>
     );
   }
-  return <p className="text-muted-foreground text-sm">NVD 没有给出受影响的产品。</p>;
+  return <p className="text-muted-foreground text-sm"><UIText message="supplement.noAffectedProducts" /></p>;
 }
 
 /** 参考链接的一行：只有 http(s) 才是链接，别的协议只当文字；标签（NVD 给的分类）跟在后面。 */
@@ -111,7 +112,7 @@ function LocalPocLine({ cve, poc }: { cve: string; poc: VulnIntelLocalPoc }) {
         {poc.name}
       </Link>
       <PocSeverityBadge severity={poc.severity} />
-      {poc.verified ? <Badge variant="secondary">已验证</Badge> : null}
+      {poc.verified ? <Badge variant="secondary"><UIText message="screen.0a1b6f1b57f519" /></Badge> : null}
     </li>
   );
 }
@@ -191,12 +192,13 @@ export function VulnIntelDetailSheet({
 
         {loading ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground text-sm">
-            <Loader2Icon className="size-4 animate-spin" /> 读取详情…
+            <Loader2Icon className="size-4 animate-spin" />  <UIText message="supplement.loadingDetails" />
           </div>
         ) : null}
         {!loading && error ? (
           <div className="m-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-destructive text-sm">
-            读取详情失败：{error}
+
+            <UIText message="supplement.loadDetailsFailed" />{error}
           </div>
         ) : null}
         {!loading && !error ? (
@@ -232,7 +234,8 @@ export function VulnIntelDetailSheet({
                 <span className="tabular-nums">{vulnIntelEpssText(shown.epss)}</span>
                 {(shown.epss_percentile ?? 0) > 0 ? (
                   <span className="ml-2 text-muted-foreground text-xs tabular-nums">
-                    百分位 {((shown.epss_percentile ?? 0) * 100).toFixed(1)}%
+
+                    <UIText message="supplement.percentile" /> {((shown.epss_percentile ?? 0) * 100).toFixed(1)}%
                   </span>
                 ) : null}
               </Fact>
@@ -254,11 +257,12 @@ export function VulnIntelDetailSheet({
                   <div className="space-y-0.5">
                     {shown.kev_name ? <div>{shown.kev_name}</div> : null}
                     <div className="text-muted-foreground text-xs tabular-nums">
-                      收录 {shown.kev_added || "—"}
+
+                      <UIText message="supplement.kevAdded" /> {shown.kev_added || "—"}
                       {shown.kev_due ? ` · 修复期限 ${shown.kev_due}` : ""}
                     </div>
                     {shown.kev_required_action ? (
-                      <div className="text-muted-foreground text-xs">处置要求：{shown.kev_required_action}</div>
+                      <div className="text-muted-foreground text-xs"><UIText message="supplement.requiredActionLabel" />{shown.kev_required_action}</div>
                     ) : null}
                   </div>
                 </Fact>
@@ -266,7 +270,7 @@ export function VulnIntelDetailSheet({
             </dl>
 
             <section>
-              <h3 className="mb-1 text-muted-foreground text-xs">描述</h3>
+              <h3 className="mb-1 text-muted-foreground text-xs"><UIText message="screen.dc2ba467fc7ac9" /></h3>
               <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                 {shown.summary || "（NVD 没有给英文描述）"}
               </p>
@@ -274,13 +278,14 @@ export function VulnIntelDetailSheet({
 
             <section>
               <h3 className="mb-1 text-muted-foreground text-xs">
-                受影响产品与版本{ranges.length ? `（${ranges.length}）` : ""}
+
+                <UIText message="supplement.affectedProductsAndVersions" />{ranges.length ? `（${ranges.length}）` : ""}
               </h3>
               <AffectedRanges ranges={ranges} products={products} />
             </section>
 
             <section>
-              <h3 className="mb-1 text-muted-foreground text-xs">参考链接{refs.length ? `（${refs.length}）` : ""}</h3>
+              <h3 className="mb-1 text-muted-foreground text-xs"><UIText message="supplement.references" />{refs.length ? `（${refs.length}）` : ""}</h3>
               {refs.length ? (
                 <ul className="space-y-1">
                   {refs.map((link) => (
@@ -288,12 +293,12 @@ export function VulnIntelDetailSheet({
                   ))}
                 </ul>
               ) : (
-                <p className="text-muted-foreground text-sm">没有参考链接。</p>
+                <p className="text-muted-foreground text-sm"><UIText message="supplement.noReferences" /></p>
               )}
             </section>
 
             <section>
-              <h3 className="mb-1 text-muted-foreground text-xs">本地 PoC</h3>
+              <h3 className="mb-1 text-muted-foreground text-xs"><UIText message="supplement.localPoc" /></h3>
               {localPocs.length ? (
                 <ul className="space-y-1.5">
                   {localPocs.map((poc) => (
@@ -302,12 +307,14 @@ export function VulnIntelDetailSheet({
                 </ul>
               ) : (
                 <p className="text-muted-foreground text-sm">
-                  本地 PoC 库里没有引用这条 CVE 的启用条目。{" "}
+
+                  <UIText message="supplement.noLocalPocForCve" />{" "}
                   <Link
                     href={vulnIntelPocLink(shown.id)}
                     className="text-primary underline underline-offset-2 hover:no-underline"
                   >
-                    去 PoC 库检索
+
+                    <UIText message="supplement.searchPocLibrary" />
                   </Link>
                 </p>
               )}
@@ -320,7 +327,8 @@ export function VulnIntelDetailSheet({
           {nvd ? (
             <Button variant="outline" size="sm" asChild>
               <a href={nvd} target="_blank" rel="noopener noreferrer">
-                在 NVD 查看
+
+                <UIText message="supplement.viewOnNvd" />
                 <ExternalLinkIcon data-icon="inline-end" />
               </a>
             </Button>

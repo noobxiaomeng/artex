@@ -3,6 +3,7 @@
 // 叫法（2026-12-02 定）：「模式」只指作战模式，选档位的地方叫「档位」，档位的名字不带「模式」二字——
 // 后端写的换档告知用的是 yaml 里的 name，这里的卡片名要与它一字不差。
 
+import type { UITranslate } from "@/i18n/use-ui-translation";
 import type { ProfileSwitchOk, Task } from "@/lib/types";
 
 export type ProfileKey = "general" | "src" | "redteam";
@@ -58,9 +59,13 @@ export const PROFILE_CARDS: readonly ProfileCard[] = [
 const CARD_BY_KEY = new Map<string, ProfileCard>(PROFILE_CARDS.map((card) => [card.key, card]));
 
 // profileLabel 空串=未挂档位，按通用档显示；未知 key 原样返回，方便界面暴露脏数据。
-export function profileLabel(key: string): string {
-  if (!key) return "通用";
-  return CARD_BY_KEY.get(key)?.name ?? key;
+// PROFILE_CARDS keeps canonical Chinese names for backend/YAML parity; ui only
+// translates the display boundary.
+export function profileLabel(key: string, ui?: UITranslate): string {
+  const normalized = key || "general";
+  if (!CARD_BY_KEY.has(normalized)) return normalized;
+  if (!ui) return CARD_BY_KEY.get(normalized)?.name ?? normalized;
+  return ui(`fixed.profile.${normalized}`);
 }
 
 // profileBadge 列表徽标：只有 src 与 redteam 出字，general 与未挂档位不出徽标。
@@ -77,8 +82,9 @@ export function effectiveProfile(task: Pick<Task, "profile" | "mode">): string {
 }
 
 // stanceLabel 与 db/task_profile.go 的两个常量（standard / no_refusal）对齐。
-export function stanceLabel(stance: string): string {
-  return stance === "no_refusal" ? "不拒答" : "标准";
+export function stanceLabel(stance: string, ui?: UITranslate): string {
+  const key = stance === "no_refusal" ? "noRefusal" : "standard";
+  return ui ? ui(`fixed.stance.${key}`) : stance === "no_refusal" ? "不拒答" : "标准";
 }
 
 // switchDialogModel 生成换档确认弹窗的三段文案（设计 §10.7）：会变 / 生效 / 留痕。

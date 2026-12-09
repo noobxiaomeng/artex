@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/engagement"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/taskprofile"
 	"github.com/Autumn-27/norma/harness"
@@ -135,8 +136,9 @@ type Engine struct {
 	// Every long-lived task goroutine (planner, workers and deadline coordinator)
 	// runs under one task-scoped context. Successful deletion cancels that context,
 	// waits for all goroutines, then releases every task-level Engine reference.
-	runtimeMu sync.Mutex
-	runtimes  map[string]*taskRuntime
+	runtimeMu   sync.Mutex
+	runtimes    map[string]*taskRuntime
+	workerPools sync.Map // taskID -> *taskWorkerPool; each pool serializes claims with resizing
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -174,7 +176,7 @@ type Engine struct {
 	resolveAuthoritative bool
 	workerResolve        func(t *Task, slot WorkerSlot) (*agent.Worker, error)
 	slotState            sync.Map // task/slot -> slotAvailability
-	slotPlans            sync.Map // task -> map[slot name]WorkerSlot; immutable for a run
+	slotPlans            sync.Map // task -> immutable snapshot of slot name/profile routing
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness    func() bool
@@ -239,6 +241,9 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		mgr.RequestIdleStop(sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: taskID})
+	}
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -254,9 +259,13 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = mgr.Stop(sctx, sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: taskID})
+		cancel()
+	}
 	return true
 }
-
 func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
 	e.deleteMu.Lock()
 	if !e.IsDeleting(taskID) {
@@ -365,6 +374,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
 	e.slotPlans.Delete(taskID)
+	e.workerPools.Delete(taskID)
 	e.slotState.Range(func(key, _ any) bool {
 		keyText, ok := key.(string)
 		if ok && strings.HasPrefix(keyText, taskID+"/") {
@@ -372,6 +382,11 @@ func (e *Engine) StopTask(taskID string) {
 		}
 		return true
 	})
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = mgr.Remove(rctx, sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: taskID})
+		cancel()
+	}
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -401,6 +416,9 @@ func (e *Engine) Resume(t *Task) {
 	defer e.deleteMu.RUnlock()
 	if e.IsDeleting(t.ID) {
 		return
+	}
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		mgr.ClearIdleStop(sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: t.ID})
 	}
 	e.paused.Delete(t.ID)
 	// 用户点「继续」= 明确要求重新启动：清掉「被档位判点拒绝」的标记，恢复路径照常
@@ -479,10 +497,14 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+	if m != nil {
+		m.SetWorkerConfigChangedCallback(e.ReconcileDefaultWorkers)
+	}
+	return e
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -874,9 +896,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		log.Printf("[engine] task %s worker pool invalid, using legacy workers: %v", t.ID, err)
 		slots, _ = ExpandWorkerSlots(nil, workerCountForTask(t, e.m.Workers()))
 	}
-	// 专职 agent slot（fofa_scout）：认领 payload.agent 路由意图。装配放在下面的档位装载
-	// 之后——装不装取决于档位：红队档同时禁了 fofa-src 技能与 fofa MCP 时，这条通道整建制
-	// 失效，装配出来的 slot 注定领不到能跑的活（评审 #35）。
+	// 专职 agent slot 是否可装在档位装载之后决定。
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -904,16 +924,17 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		log.Printf("[engine] task %s 拒绝启动：档位快照读不到: %v", t.ID, startErr)
 		return
 	}
-	// 档位装好后再决定 fofa_scout 全职能否装配：档位把这条通道禁掉时不装（评审 #35）。
+	// 档位装好后再决定专职 slot；动态 worker pool 随后按此计划协调扩缩容。
 	slots = e.appendFofaScoutSlot(taskprofile.RuntimeFrom(ctx), slots)
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+len(slots))
-	// 启动成功 → 清掉「曾被档位判点拒绝」的标记，恢复路径可以照常 Resume。
+	rt := e.registerTaskRoutines(ctx, t.ID, 1)
 	e.profileBlocked.Delete(t.ID)
 	plan := make(map[string]WorkerSlot, len(slots))
 	for _, slot := range slots {
 		plan[slot.Name] = slot
 	}
 	e.slotPlans.Store(t.ID, plan)
+	pool := &taskWorkerPool{runtime: rt, task: t, loops: make(map[string]*workerSlotRuntime)}
+	e.workerPools.Store(t.ID, pool)
 	e.deleteMu.RUnlock()
 	// 在早退之后、registerTaskRoutines 之前（此时仍在 deleteMu.RLock 里，见上面 unlock），这里已经
 	// 在锁外：取一次换档告知、把「本次运行的 Runtime」（可能带告知）记进 runProfiles，并让后续
@@ -923,10 +944,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	ctx = e.withRunProfileNotice(ctx, t)
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
-	for _, slot := range slots {
-		slot := slot
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, slot) })
-	}
+	e.ReconcileWorkers(t)
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
 	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
 	// 是 open,或已被上面刚起的 worker 抢先 claim 成 running——两种都算「有活干」,一律跳过
@@ -1001,20 +1019,20 @@ func (e *Engine) parkProfileStartBlocked(t *Task, cause error) {
 // workerSlotsForTask preserves an explicit task concurrency override. Tasks
 // using the global default inherit its model pools and their pinned profiles.
 func workerSlotsForTask(t *Task, pools []WorkerPool, global int) ([]WorkerSlot, error) {
-	if t != nil && t.WorkerCount > 0 {
+	if t != nil && t.lifecycleSnapshot().WorkerCount > 0 {
 		return ExpandWorkerSlots(nil, workerCountForTask(t, global))
 	}
 	return ExpandWorkerSlots(pools, global)
 }
 
 func workerCountForTask(t *Task, global int) int {
-	if t != nil && t.WorkerCount > 0 {
-		// Direct database edits can bypass validation; cap those values so the
-		// engine never starts more than the supported per-task worker count.
-		if t.WorkerCount > db.MaxTaskWorkerCount {
-			return db.MaxTaskWorkerCount
+	if t != nil {
+		if count := t.lifecycleSnapshot().WorkerCount; count > 0 {
+			if count > db.MaxTaskWorkerCount {
+				return db.MaxTaskWorkerCount
+			}
+			return count
 		}
-		return t.WorkerCount
 	}
 	return global
 }
@@ -1127,6 +1145,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				Summary: fmt.Sprintf("本轮规划未启动：档位快照读不到（%v）", profileErr)})
 			return
 		}
+		// 作战阶段状态（软引导）：现算一次进度经 ctx 带给规划者；没绑模式的任务零读库。
+		// 终局轮不注入——那一轮只判目标，见 runFinalPlannerRound。
+		planCtx = e.withEngagementStatus(planCtx, t)
 		// 连续空轮升级：连续 plannerEmptyEscalateAt 轮没有状态变化，本轮输入末尾带硬指令
 		// （常态提示里已有「目标未达成就要另开或续派」，但模型仍会只读图就结束一轮）。
 		if n := e.plannerEmptyRounds(t.ID); n >= plannerEmptyEscalateAt {
@@ -1197,9 +1218,6 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
-// plannerRoundSkipped 是一轮规划开始前的各道闸，依次是：空转止损 / 预算是否刚判定它该收尾、这次唤醒
-// 能不能整轮省掉（图谱没变的心跳轮）、这个任务现在是不是根本不该规划（暂停 / 删除中 / 已终态 /
-// 收尾中）。返回 true = 本轮不跑。调用方已确认 LLM 可用（planner 非 nil）。
 func (e *Engine) plannerRoundSkipped(ctx context.Context, t *Task, src string) bool {
 	// 任务级空转止损放在最前面：图谱没变、意图在跑恰恰是空转任务的样子，不能让下面的「心跳瘦身」
 	// 把它一起跳掉。暂停 / 删除中 / 收尾中 / 已终态的任务在 claimIdleSettle 里自己就排除掉了。
@@ -1250,16 +1268,17 @@ func (e *Engine) plannerRoundSkipped(ctx context.Context, t *Task, src string) b
 	return false
 }
 
-func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
+func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, control *workerSlotRuntime) {
+	idleCtx := control.idleCtx
 	for {
 		select {
-		case <-ctx.Done():
+		case <-idleCtx.Done():
 			return
 		default:
 		}
 		var worker *agent.Worker
 		var resolveErr error
-		if slot.AgentKey != "" || slot.ProfileID > 0 {
+		if slot.ProfileID > 0 || slot.AgentKey == FofaScoutAgentKey {
 			if e.workerResolve == nil {
 				resolveErr = errors.New("pinned worker resolver unavailable")
 			} else {
@@ -1276,13 +1295,13 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 			_, worker = e.snapshotFor(t)
 		}
 		if worker == nil {
-			if sleepCtx(ctx, 1500*time.Millisecond) {
+			if sleepCtx(idleCtx, 1500*time.Millisecond) {
 				return
 			}
 			continue
 		}
 		if e.IsPaused(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
 			continue // user-paused: don't claim/execute intents
@@ -1291,7 +1310,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 			return
 		}
 		if e.isSettling(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
 			continue // 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)
@@ -1316,7 +1335,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 			continue
 		}
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
@@ -1324,9 +1343,20 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
-		claimed := e.runWorkerStep(ctx, t, slot, worker)
+		// Retirement and the next claim share the pool lock. Execute outside it:
+		// a running model call must not block saving a new pool configuration.
+		var intent *db.Node
+		control.pool.mu.Lock()
+		if idleCtx.Err() == nil {
+			intent = e.claimNext(t, slot)
+		}
+		control.pool.mu.Unlock()
+		claimed := intent != nil
+		if claimed {
+			claimed = e.runWorkerStep(ctx, t, slot, worker, intent)
+		}
 		e.decInflight(t.ID)
-		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
+		if !claimed && sleepCtx(idleCtx, 800*time.Millisecond) {
 			return
 		}
 	}
@@ -1335,17 +1365,13 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot) {
 // runWorkerStep claims one intent from the frontier and fully settles it via
 // runIntent. Returns false when nothing was claimable. The pool worker loop is its
 // only caller.
-func (e *Engine) runWorkerStep(ctx context.Context, t *Task, slot WorkerSlot, worker *agent.Worker) bool {
-	intent := e.claimNext(t, slot)
-	if intent == nil {
-		return false
-	}
+func (e *Engine) runWorkerStep(ctx context.Context, t *Task, slot WorkerSlot, worker *agent.Worker, intent *db.Node) bool {
 	log.Printf("[worker %s] task %s 领取意图 #%d", slot.Name, t.ID, intent.ID)
 	return e.runIntent(ctx, t, slot.Name, worker, intent, "", "")
 }
 
 // runIntent executes and fully settles one already-claimed (state=running) intent.
-// Both the pool worker loop (via runWorkerStep) and the human-message handler (via
+// Both the pool worker loop and the human-message handler (via
 // runDetachedIntent, a dedicated goroutine outside the worker pool) call it, so the
 // execute/retry/state-write logic lives in exactly one place. A non-empty message
 // is injected as this turn's input through ExecuteWithMessage; requestID keys the

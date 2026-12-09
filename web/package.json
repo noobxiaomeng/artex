@@ -3,23 +3,22 @@
   "version": "2.2.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p 5173",
     "build": "next build",
-    "build:static": "NEXT_EXPORT=1 next build",
+    "build:static": "node scripts/build-static.mjs",
     "postbuild:static": "node scripts/precompress.mjs",
     "start": "next start",
     "lint": "biome lint",
     "format": "biome format --write",
     "check": "biome check",
     "check:fix": "biome check --write",
-    "test": "node --test src/components/repeater/repeater-store.test.mjs src/components/repeater/repeater-replay.test.mjs src/lib/activity-merge.test.mjs src/lib/burp-format.test.mjs src/lib/engagement-meta.test.mjs src/lib/mock/delivery-engagement.test.mjs src/lib/api-proxy-pool.test.cjs src/lib/api-version.test.cjs src/lib/chat-mentions.test.mjs src/lib/finding-severity.test.mjs src/lib/mock/finding-time-sort.test.cjs src/lib/task-profile.test.mjs src/lib/task-profile-api.test.cjs src/lib/task-profile-types.test.cjs src/lib/mock/task-profile-switch.test.cjs src/lib/poc-meta.test.mjs src/lib/mock/pocs.test.mjs src/lib/vulnintel-meta.test.mjs src/lib/mock/vulnintel.test.mjs src/lib/llm-rotate.test.mjs src/lib/evidence-verify.test.mjs src/lib/finding-events.test.mjs src/lib/idle-stop.test.mjs src/lib/status.test.mjs src/lib/budget.test.mjs src/lib/judge-mode.test.mjs src/lib/coverage-matrix.test.mjs src/lib/api.test.mjs src/lib/nav-prefetch-plan.test.mjs",
+    "test": "node --test src/components/repeater/repeater-store.test.mjs src/components/repeater/repeater-replay.test.mjs src/lib/activity-merge.test.mjs src/lib/burp-format.test.mjs src/lib/engagement-meta.test.mjs src/lib/mock/delivery-engagement.test.mjs src/lib/api-proxy-pool.test.cjs src/lib/api-version.test.cjs src/lib/chat-mentions.test.mjs src/lib/finding-severity.test.mjs src/lib/agent-load-error.test.mjs src/lib/report-backfill.test.mjs src/lib/mock/finding-time-sort.test.cjs src/lib/task-profile.test.mjs src/lib/task-profile-api.test.cjs src/lib/task-profile-types.test.cjs src/lib/mock/task-profile-switch.test.cjs src/lib/poc-meta.test.mjs src/lib/mock/pocs.test.mjs src/lib/vulnintel-meta.test.mjs src/lib/mock/vulnintel.test.mjs src/lib/llm-rotate.test.mjs src/lib/evidence-verify.test.mjs src/lib/finding-events.test.mjs src/lib/idle-stop.test.mjs src/lib/status.test.mjs src/lib/budget.test.mjs src/lib/judge-mode.test.mjs src/lib/coverage-matrix.test.mjs src/lib/api.test.mjs src/lib/nav-prefetch-plan.test.mjs src/lib/pagination-summary.test.mjs src/lib/audit-ui-guards.test.mjs src/lib/dismiss-layer-guard.test.mjs src/lib/tasks-page-guards.test.mjs src/lib/traffic-picker.test.mjs src/lib/dev-port.test.mjs src/lib/audit-b29-ui-pins.test.mjs src/lib/http-code-block-search.test.mjs src/components/repeater/repeater-race-guards.test.mjs src/lib/ui-primitives.test.mjs src/lib/mock/b32-mock-consistency.test.mjs src/lib/b32-ui-copy.test.mjs src/lib/login-error.test.mjs src/lib/traffic-total.test.mjs src/lib/mock/coverage.test.mjs src/lib/chat-draft-orphan.test.mjs src/lib/workspace-request-guard.test.mjs src/lib/mcp-tools-request-guard.test.mjs src/lib/schedule-weekdays.test.mjs src/lib/components-audit-fixes.test.mjs src/lib/visibility-toggle.test.mjs src/lib/mock/handler-routes.test.mjs src/lib/mock/handler-routes-r2.test.mjs src/lib/mock/mock-fidelity-r2.test.mjs src/lib/sync-reload.test.mjs src/lib/token-daily.test.mjs src/lib/ui-state-pins.test.mjs src/lib/coverage-graph-truncation.test.mjs src/components/repeater/repeater-bulk-delete.test.mjs src/lib/intercept-pending.test.mjs src/lib/intercept-pending-api.test.cjs src/lib/asset-selection.test.mjs src/lib/delivery-draft.test.mjs src/lib/reproduction-refs.test.mjs src/lib/skill-file-editor.test.mjs src/lib/finding-groups-intake.test.mjs src/lib/delivery-stats-display.test.mjs src/lib/intercept-monitor.test.mjs",
+    "test:i18n": "node --experimental-strip-types --test src/i18n/i18n.test.cjs src/i18n/screen-pages.test.cjs src/lib/chat-mentions.test.mjs src/lib/api-errors.test.cjs src/lib/api-intelligence.test.cjs src/lib/coverage-graph-lifecycle.test.cjs",
     "prepare": "husky",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
   },
   "lint-staged": {
-    "*.{js,ts,jsx,tsx}": [
-      "biome check --write --no-errors-on-unmatched"
-    ]
+    "*.{js,ts,jsx,tsx}": ["biome check --write --no-errors-on-unmatched"]
   },
   "dependencies": {
     "@antv/g6": "^5.1.1",
@@ -47,6 +46,7 @@
     "date-fns": "^4.4.0",
     "embla-carousel-react": "^8.6.0",
     "geist": "^1.7.2",
+    "i18next": "^27.1.0",
     "input-otp": "^1.4.2",
     "lucide-react": "^1.22.0",
     "next": "^16.2.9",
@@ -56,6 +56,7 @@
     "react-day-picker": "^10.0.1",
     "react-dom": "^19.2.7",
     "react-hook-form": "^7.80.0",
+    "react-i18next": "^18.0.1",
     "react-is": "^19.2.7",
     "react-markdown": "^10.1.0",
     "react-resizable-panels": "^4.12.0",

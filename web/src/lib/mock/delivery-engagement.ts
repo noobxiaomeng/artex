@@ -22,6 +22,8 @@ import type {
   FindingReportStatus,
   FindingReproduction,
   GenerateReportResponse,
+  ReportBackfillMode,
+  ReportBackfillResult,
   ReportDetail,
   ReportListResponse,
   ReportRecord,
@@ -613,5 +615,47 @@ export function mockGenerateFindingReport(finding: DemoFinding): GenerateReportR
     agent_key: "reporter",
     finding_id: numericFindingId(finding),
     finding_node_id: 0,
+  };
+}
+
+// 批量补写报告：按档位从演示漏洞里挑几条，返回后端的聚合计数形状
+// （server/finding_report_jobs.go 的 reportBacklogResult）。演示模式不真跑 Agent，
+// 这里只保证界面拿到的字段齐全、不会把 undefined 显示给人。
+export function mockReportBackfill(
+  body: Record<string, unknown> | null | undefined,
+  findings: readonly DemoFinding[],
+): ReportBackfillResult {
+  const rawMode = body?.mode;
+  const mode: ReportBackfillMode = rawMode === "stale" || rawMode === "all" ? rawMode : "missing";
+  const rawLimit = body?.limit;
+  const limit = typeof rawLimit === "number" && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+  const rawTask = body?.task_id;
+  const taskKey = rawTask != null && rawTask !== "" ? String(rawTask) : undefined;
+  // 演示数据的 task_id 是 "t-acme-web" 这类字符串，请求里可能是数字；两边都转字符串比，
+  // 只要有一边对得上就算命中。
+  const scoped = findings.filter(
+    (f) => taskKey === undefined || String(f.task_id) === taskKey || String(Number(taskKey)) === String(f.task_id),
+  );
+  const eligible = scoped.filter((f) => {
+    const hasReport = Boolean(f.report?.trim());
+    // 演示数据里没有 evidence_version，stale 视作「有报告即过期」。
+    // 与后端 db/finding_reports.go 对齐：missing = 没报告；stale = 有报告但过期；
+    // all = 两者都要（missing ∪ stale），不是只挑有报告的。
+    if (mode === "missing") return !hasReport;
+    if (mode === "stale") return hasReport;
+    return true; // all
+  });
+  const picked = eligible.slice(0, limit).map((f) => numericFindingId(f));
+  const numericTask =
+    taskKey !== undefined && Number.isInteger(Number(taskKey)) && Number(taskKey) > 0 ? Number(taskKey) : undefined;
+  return {
+    mode,
+    ...(numericTask !== undefined ? { task_id: numericTask } : {}),
+    started: picked.length,
+    finding_ids: picked,
+    already_running: 0,
+    skipped_low_src: 0,
+    skipped_no_node: 0,
+    rejected: 0,
   };
 }

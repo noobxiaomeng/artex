@@ -16,6 +16,7 @@ import { BOX_META } from "@/lib/engagement-meta";
 import { profileLabel } from "@/lib/task-profile";
 import type { EngagementMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 // Select 不接受空串当选项值，用这个哨兵表示「不绑定」。
 const NONE = "__none__";
@@ -48,11 +49,12 @@ export function EngagementModePicker({
   return (
     <Field>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <FieldLabel htmlFor={id}>作战模式（可选）</FieldLabel>
+        <FieldLabel htmlFor={id}><UIText message="supplement.engagementModeOptional" /></FieldLabel>
         {selected ? (
           <Button type="button" variant="ghost" size="sm" className="h-7" onClick={() => onChange(null)}>
             <XIcon data-icon="inline-start" />
-            清除
+
+            <UIText message="screen.bce2377283c245" />
           </Button>
         ) : null}
       </div>
@@ -64,7 +66,7 @@ export function EngagementModePicker({
           <SelectValue placeholder="不绑定：按标准流程走" />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={NONE}>不绑定（标准流程）</SelectItem>
+          <SelectItem value={NONE}><UIText message="supplement.noEngagementModeOption" /></SelectItem>
           {modes.map((mode) => (
             <SelectItem key={mode.key} value={mode.key}>
               <ModeIcon modeKey={mode.key} className="size-3.5 text-muted-foreground" />
@@ -74,7 +76,8 @@ export function EngagementModePicker({
         </SelectContent>
       </Select>
       <FieldDescription>
-        作战模式决定阶段路线、闸门与演进规则，建任务时会把作战简报写进描述；下面的「档位」管能做什么。
+
+        <UIText message="supplement.engagementModeDescription" />
       </FieldDescription>
 
       {selected ? (
@@ -94,12 +97,13 @@ export function EngagementModePicker({
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <Badge variant="outline" className="gap-1">
               <SparklesIcon className="size-3" />
-              {selected.stages.length} 阶段
+              {selected.stages.length}  <UIText message="supplement.stagesSuffix" />
             </Badge>
-            <Badge variant="outline">{gateCount} 闸门</Badge>
-            <Badge variant="outline">{selected.evolutions.length} 条演进</Badge>
+            <Badge variant="outline">{gateCount}  <UIText message="supplement.gatesSuffix" /></Badge>
+            <Badge variant="outline">{selected.evolutions.length}  <UIText message="supplement.evolutionsSuffix" /></Badge>
             <span className="text-muted-foreground">
-              默认：档位「{profileLabel(selected.profile)}」
+
+              <UIText message="supplement.defaultTierPrefix" />{profileLabel(selected.profile)}」
               {selected.min_workers ? ` · Worker ≥ ${selected.min_workers}` : ""}
               {selected.seed_first_intent ? " · 创建即下发首个意图" : ""}
             </span>
@@ -125,19 +129,20 @@ export function EngagementModePicker({
                 onClick={() => onApplyTemplate(selected)}
               >
                 <FileTextIcon data-icon="inline-start" />
-                填入默认描述与目标
+
+                <UIText message="supplement.applyModeTemplate" />
               </Button>
             ) : null}
             <Button asChild size="sm" variant="ghost" className="h-7">
-              <Link href={`/function/modes/detail?key=${encodeURIComponent(selected.key)}`}>查看模式详情</Link>
+              <Link href={`/function/modes/detail?key=${encodeURIComponent(selected.key)}`}><UIText message="supplement.viewModeDetails" /></Link>
             </Button>
             <Tooltip>
               <TooltipTrigger asChild>
                 <InfoIcon className="size-3.5 text-muted-foreground" />
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                选中时档位、Worker 数、首个意图会按上面的默认值预填，可以再改。建任务时后端会把作战简报追加到描述末尾：
-                模式、阶段路线、每阶段闸门、硬约束与演进规则；禁止类的硬约束同时落成任务约束。这里不用手动改描述。
+
+                <UIText message="supplement.engagementModePrefillHint" />
               </TooltipContent>
             </Tooltip>
           </div>

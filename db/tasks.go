@@ -59,15 +59,14 @@ type Task struct {
 	ParentRef          string     `json:"parent_ref,omitempty"` // 父任务 id(编排 spawn 记录;空=顶层)
 	CreatedAt          time.Time  `json:"created_at"`
 	CompletedAt        *time.Time `json:"completed_at,omitempty"` // 进入终态(done/failed/timeout)的时刻;非终态为 nil
-	// 无成果止损（可选，按实际运行时长做一次检查）：默认值让存量任务保持原行为。
-	// StopReason 在收尾进行中就把停下的原因落库，重启后据此把收尾做完。
+	// Optional active-runtime checkpoint; StopReason also persists a pending stop.
 	NoResultSeconds     int        `json:"no_result_seconds"`
 	NoResultMinFindings int        `json:"no_result_min_findings"`
 	NoResultMinSeverity string     `json:"no_result_min_severity"`
 	NoResultBaseSeconds int64      `json:"no_result_base_seconds"`
 	NoResultCheckedAt   *time.Time `json:"no_result_checked_at,omitempty"`
 	StopReason          string     `json:"stop_reason"`
-	// 任务级超时(见 docs/任务级超时与收尾设计.md)。
+	// 任务级绝对墙钟超时。
 	TimeoutSeconds      int        `json:"timeout_seconds"`        // 0=不限时
 	FirstRunAt          *time.Time `json:"first_run_at,omitempty"` // 首次真正开始运行的时刻(非 created_at);nil=尚未运行
 	DeadlineAt          *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds;nil=不限或未运行
@@ -188,6 +187,9 @@ func normalizeWorkerCount(n int) int {
 }
 
 func validateWorkerCount(n int) error {
+	if n < 0 {
+		return fmt.Errorf("Worker 运行数量不能为负数")
+	}
 	if n > MaxTaskWorkerCount {
 		return fmt.Errorf("Worker 运行数量最多 %d", MaxTaskWorkerCount)
 	}
@@ -560,17 +562,23 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 	return out, nil
 }
 
-// TaskPatch updates editable metadata and global asset visibility.
+// TaskPatch updates editable metadata, asset visibility, and worker concurrency.
 type TaskPatch struct {
 	Name              *string
 	Remark            *string
 	Pinned            *bool
 	ShareGlobalAssets *bool
+	WorkerCount       *int
 }
 
-// UpdateTask applies a partial metadata/visibility mutation and returns the updated row.
+// UpdateTask applies a partial metadata/runtime-policy mutation and returns the updated row.
 // Re-pinning an already pinned task preserves its original position.
 func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
+	if patch.WorkerCount != nil {
+		if err := validateWorkerCount(*patch.WorkerCount); err != nil {
+			return nil, err
+		}
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	remark = CASE WHEN $5::boolean THEN $6 ELSE remark END,
@@ -579,9 +587,10 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 		WHEN $4::boolean THEN COALESCE(pinned_at, now())
 		ELSE NULL
 	END,
-	share_global_assets = COALESCE($7::boolean, share_global_assets)
+	share_global_assets = COALESCE($7::boolean, share_global_assets),
+	worker_count = COALESCE($8::integer, worker_count)
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Remark != nil, patch.Remark, patch.ShareGlobalAssets))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Remark != nil, patch.Remark, patch.ShareGlobalAssets, patch.WorkerCount))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -753,8 +762,8 @@ func (d *DB) SetTerminalStatusGuardedRuntime(id int64, status string) (active in
 	return d.SetTerminalStatusGuardedReasonRuntime(id, status, "")
 }
 
-// SetTerminalStatusGuardedReasonRuntime 把终态和它的原因（stop_reason）一起提交。
-// 只有 timeout 可以带原因（无成果止损复用 timeout 状态）。
+// SetTerminalStatusGuardedReasonRuntime commits the terminal status and its cause together.
+// Only timeout may carry a stop reason (also used for no-result/idle/budget stops).
 func (d *DB) SetTerminalStatusGuardedReasonRuntime(id int64, status, reason string) (active int64, started *time.Time, won bool, err error) {
 	if status != "timeout" {
 		reason = ""

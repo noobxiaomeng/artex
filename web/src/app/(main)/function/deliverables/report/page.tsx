@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { ReportDocument } from "@/components/delivery/report-document";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api, errorStatus } from "@/lib/api";
 import type { DeliveryDoc, ReportDetail, ReportRecord } from "@/lib/types";
 
@@ -27,9 +28,9 @@ function reportDetailOf(result: Partial<ReportDetail> | null | undefined): Repor
   return result as ReportDetail;
 }
 
-function fmtTime(iso: string): string {
+function fmtTime(iso: string, locale: string): string {
   const at = new Date(iso);
-  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString("zh-CN", { hour12: false });
+  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString(locale, { hour12: false });
 }
 
 /**
@@ -37,6 +38,7 @@ function fmtTime(iso: string): string {
  * 预览只读——要改内容得回漏洞详情改交付内容，再重新生成。
  */
 function ReportPreviewInner() {
+  const { ui, liveUI, i18n } = useUITranslation();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const [detail, setDetail] = React.useState<ReportDetail | null>(null);
@@ -50,7 +52,7 @@ function ReportPreviewInner() {
     setDetail(null);
     setNotice("");
     if (!id) {
-      setNotice("地址里缺少报告编号");
+      setNotice(liveUI("fixed.reportIdRequired"));
       return;
     }
     api
@@ -59,22 +61,22 @@ function ReportPreviewInner() {
         if (mine !== loadSeq.current) return;
         const detail = reportDetailOf(result);
         if (detail) setDetail(detail);
-        else setNotice(`报告 ${id} 不存在或已删除`);
+        else setNotice(liveUI("fixed.reportNotFound", { id }));
       })
       .catch((err) => {
         if (mine !== loadSeq.current) return;
-        setNotice(errorStatus(err) === 404 ? `报告 ${id} 不存在或已删除` : `读报告失败：${errMsg(err)}`);
+        setNotice(errorStatus(err) === 404 ? liveUI("fixed.reportNotFound", { id }) : liveUI("fixed.reportLoadFailed", { message: errMsg(err) }));
       });
-  }, [id]);
+  }, [id, liveUI]);
 
   async function download(format: "docx" | "md") {
     if (!detail) return;
     setBusy(format);
     try {
       await api.downloadReport(detail.record.id, format);
-      toast.success(format === "docx" ? "Word 报告已下载" : "Markdown 已下载");
+      toast.success(liveUI(format === "docx" ? "fixed.wordDownloaded" : "fixed.markdownDownloaded"));
     } catch (err) {
-      toast.error(`下载失败：${errMsg(err)}`);
+      toast.error(liveUI("fixed.downloadFailed", { message: errMsg(err) }));
     } finally {
       setBusy(null);
     }
@@ -83,11 +85,11 @@ function ReportPreviewInner() {
   if (!detail) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-sm text-muted-foreground">{notice || "加载中…"}</p>
+        <p className="text-sm text-muted-foreground">{notice || ui("common.loading")}</p>
         <Button asChild variant="outline" size="sm">
           <Link href="/function/deliverables">
             <ArrowLeftIcon data-icon="inline-start" />
-            返回交付报告
+            {ui("fixed.backToReports")}
           </Link>
         </Button>
       </div>
@@ -98,7 +100,7 @@ function ReportPreviewInner() {
   return (
     <div className="flex flex-1 flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Button asChild variant="ghost" size="icon" className="size-7" aria-label="返回交付报告">
+        <Button asChild variant="ghost" size="icon" className="size-7" aria-label={ui("fixed.backToReports")}>
           <Link href="/function/deliverables">
             <ArrowLeftIcon />
           </Link>
@@ -108,25 +110,28 @@ function ReportPreviewInner() {
             {record.title}
           </h1>
           <p className="truncate text-xs text-muted-foreground">
-            {record.finding_count} 个漏洞 · {fmtTime(record.created_at)} · 生成时的快照，与导出的 Word 同版式
+            {ui("fixed.reportSnapshotMeta", {
+              count: record.finding_count,
+              time: fmtTime(record.created_at, i18n.resolvedLanguage ?? "zh-CN"),
+            })}
           </p>
         </div>
         {record.incomplete > 0 ? (
           <Badge
             variant="outline"
             className="border-amber-500/40 text-amber-700 dark:text-amber-400"
-            title="这些漏洞的交付内容有缺段，正文里已标「待补录」"
+            title={ui("fixed.incompleteHelp")}
           >
-            {record.incomplete} 个待补录
+            {ui("fixed.incompleteCount", { count: record.incomplete })}
           </Badge>
         ) : null}
         <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void download("md")}>
           {busy === "md" ? <Loader2Icon className="animate-spin" /> : <DownloadIcon data-icon="inline-start" />}
-          下载 Markdown
+          {ui("fixed.downloadMarkdown")}
         </Button>
         <Button type="button" size="sm" disabled={busy !== null} onClick={() => void download("docx")}>
           {busy === "docx" ? <Loader2Icon className="animate-spin" /> : <FileDownIcon data-icon="inline-start" />}
-          导出 Word
+          {ui("fixed.exportWord")}
         </Button>
       </div>
       <div className="flex-1 overflow-x-auto">

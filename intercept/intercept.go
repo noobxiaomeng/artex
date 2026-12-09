@@ -195,6 +195,8 @@ var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	// Monitor 与 Bash 同一个执行底层（后台 Spawn），绕开它等于留后台入口。
+	"Monitor",
 	// add_poc 写共享 PoC 库，人工审批落在规则层（内置规则判 ask）：不在清单里就不过任何规则。
 	db.PocAddToolName,
 }
@@ -1129,7 +1131,7 @@ func (i *Interceptor) matchAnyRule(rules []compiledRule, scan ruleScan) (Decisio
 }
 
 // decodedValueMayDecide：解码值匹配这一步允许产生哪些动作。只有「拒绝」与
-// 「转人工审批」可以；allow 只能靠原始匹配面上的命中生效（见 matchAnyRule）。
+// 「转人工审批」可以；allow 只能靠原始匹配面上的命中生效。
 func decodedValueMayDecide(action string) bool {
 	return action == "deny" || action == "ask"
 }
@@ -1148,9 +1150,11 @@ func defaultMessage(action, name string) string {
 // Log records an allow/deny rule or model decision into intercept_pending as an ALREADY-decided
 // row (status = "allowed" | "denied"), for observability. Unlike HandleAsk it does NOT
 // block and needs no user action — it makes explicit review decisions visible on the history
-// page (GET /api/intercept/history) and the task's intercept list. Best-effort: a DB
-// error is swallowed so logging never changes the tool call's outcome. The pending list
-// (status='pending') is unaffected, so it still shows only asks awaiting a decision.
+// page (GET /api/intercept/history) and the task's paginated intercept list
+// (GET /api/intercept/task/{taskID}?page=&size=). Note: the un-paginated task endpoint
+// returns only status='pending' rows (for the "any pending?" poll), so decided rows show
+// up only via the paginated list / history page. Best-effort: a DB error is swallowed so
+// logging never changes the tool call's outcome.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)

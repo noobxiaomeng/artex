@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -45,6 +46,8 @@ type mcpPoolEntry struct {
 
 	// 工具清单缓存：tools/list 的结果。多个 run 并发装配同一 server 时，
 	// 只有第一个真正发 RPC，其余复用这份快照。
+	// toolsMu protects both the once initialization and the retry after failure.
+	toolsMu   sync.Mutex
 	toolsOnce sync.Once
 	tools     []actool.CoreTool
 	toolsErr  error
@@ -63,16 +66,24 @@ var mcpPoolGlobal = &mcpPool{
 // （比如 MCP 发现流程的 45s）或即将取消的 run ctx 里。
 const mcpConnectTimeout = 60 * time.Second
 
-func mcpPoolKey(m *db.MCPServer) string {
-	return fmt.Sprintf("id:%d", m.ID)
+func mcpPoolKey(ctx context.Context, m *db.MCPServer) string {
+	key := fmt.Sprintf("id:%d", m.ID)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && m.Transport == "stdio" {
+		if target, ok := sandbox.TargetFrom(ctx); ok && target.Valid() {
+			// A pooled stdio client belongs to one container: never share it
+			// between tasks or sessions with different writable workspaces.
+			key += ":" + target.Key()
+		}
+	}
+	return key
 }
 
 // mcpConfigFingerprint 把影响连接行为的配置压成一个稳定短串。
 // env 参与指纹 —— 换了 Key，旧进程还拿着旧凭据，必须重连。
 func mcpConfigFingerprint(m *db.MCPServer) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%v",
-		m.Transport, m.Command, string(m.Args), string(m.Env), m.URL, m.Insecure)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v",
+		m.Name, m.Transport, m.Command, string(m.Args), string(m.Env), m.URL, m.Insecure)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -93,7 +104,7 @@ func probeMCP(ctx context.Context, cl mcpClient) error {
 // #8: a cached entry whose underlying process died is detected by the probe and
 // rebuilt once within this call — callers no longer inherit a dead handle.
 func (p *mcpPool) acquire(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
-	key := mcpPoolKey(m)
+	key := mcpPoolKey(ctx, m)
 	for attempt := 0; ; attempt++ {
 		entry, err := p.acquireEntry(ctx, m)
 		if err != nil {
@@ -119,7 +130,7 @@ func (p *mcpPool) acquire(ctx context.Context, m *db.MCPServer) (mcpClient, erro
 // acquireEntry is acquire's cache-and-connect core (no liveness probe).
 func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer) (*mcpPoolEntry, error) {
 	fp := mcpConfigFingerprint(m)
-	key := mcpPoolKey(m)
+	key := mcpPoolKey(ctx, m)
 
 	var entry *mcpPoolEntry
 	for { // 重试循环：处理"放锁 → 竞争者改写 → 重新读"的窗口
@@ -184,7 +195,7 @@ func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer) (*mcpPoolEn
 // acquireTools 返回该 MCP 的工具清单（进程内只发一次 tools/list）。
 // 返回副本，调用方可以自由 append。
 func (p *mcpPool) acquireTools(ctx context.Context, m *db.MCPServer) ([]actool.CoreTool, error) {
-	key := mcpPoolKey(m)
+	key := mcpPoolKey(ctx, m)
 	fp := mcpConfigFingerprint(m)
 
 	p.mu.Lock()
@@ -194,6 +205,8 @@ func (p *mcpPool) acquireTools(ctx context.Context, m *db.MCPServer) ([]actool.C
 		return nil, fmt.Errorf("mcp %s: 连接未就绪", m.Name)
 	}
 
+	entry.toolsMu.Lock()
+	defer entry.toolsMu.Unlock()
 	entry.toolsOnce.Do(func() {
 		ts, err := entry.cl.Tools(ctx)
 		if err != nil {
@@ -219,7 +232,9 @@ func (p *mcpPool) connectFn() func(context.Context, *db.MCPServer) (mcpClient, e
 	if p.connect != nil {
 		return p.connect
 	}
-	return connectMCP
+	return func(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+		return connectMCP(ctx, m, "")
+	}
 }
 
 // invalidate 按 server name 关闭并摘除池内条目（配置保存/删除时调用）。
@@ -258,6 +273,26 @@ func (p *mcpPool) sweep(keepNames map[string]bool) {
 	}
 	if len(victims) > 0 {
 		log.Printf("[mcp-pool] 已回收 %d 条失效连接", len(victims))
+	}
+}
+
+// invalidateID closes all pooled connections belonging to a server ID. Unlike
+// a name, the ID stays stable across renames and across per-target keys.
+func (p *mcpPool) invalidateID(id int64) {
+	p.mu.Lock()
+	var victims []*mcpPoolEntry
+	for k, e := range p.entries {
+		if e.serverID == id {
+			victims = append(victims, e)
+			delete(p.entries, k)
+		}
+	}
+	p.mu.Unlock()
+	for _, e := range victims {
+		go e.close()
+	}
+	if len(victims) > 0 {
+		log.Printf("[mcp-pool] 配置失效 id=%d，已摘除 %d 条连接", id, len(victims))
 	}
 }
 
@@ -329,4 +364,9 @@ func CloseMCPPool() { mcpPoolGlobal.CloseAll() }
 func MCPPoolStats() int { return mcpPoolGlobal.Stats() }
 
 // InvalidateMCPPool 按 name 使池内对应连接失效（配置变更后调用）。
+//
+// Deprecated: 条目里的 name 可能已改名；配置保存 / 删除使用 InvalidateMCPPoolByID。
 func InvalidateMCPPool(name string) { mcpPoolGlobal.invalidate(name) }
+
+// InvalidateMCPPoolByID 按 id 使池内对应连接失效；改名和删除共用这一入口。
+func InvalidateMCPPoolByID(id int64) { mcpPoolGlobal.invalidateID(id) }

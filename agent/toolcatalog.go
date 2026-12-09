@@ -154,6 +154,11 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 			return in // non-object input: don't touch it
 		}
 	}
+	// 模型把整个入参发成字面量 null 时 json.Unmarshal 把 m 置成 nil：下面的写入会
+	// panic（assignment to entry in nil map），工具整个不执行。按「没有入参」处理。
+	if m == nil {
+		m = map[string]json.RawMessage{}
+	}
 	changed := false
 	for k, dv := range defs {
 		if cur, ok := m[k]; !ok || isEmptyJSON(cur) {

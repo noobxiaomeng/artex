@@ -21,7 +21,8 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
 	filter := InterceptApprovalFilter{Status: "denied", DecisionSource: "model"}
-	_, baseline, err := d.ListAllInterceptsPage(1, 20, filter)
+	baselinePage, err := d.ListAllInterceptsPage(1, 20, filter)
+	baseline := baselinePage.Total
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,9 +86,10 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rows, total, err := d.ListTaskInterceptsPage(scope, 1, 100, tc.filter)
-			if err != nil || total != tc.want || len(rows) != tc.want {
-				t.Fatalf("count=%d rows=%d err=%v", total, len(rows), err)
+			pageRes, err := d.ListTaskInterceptsPage(scope, 1, 100, tc.filter)
+			rows, cnt := pageRes.Items, pageRes.Total
+			if err != nil || cnt != tc.want || len(rows) != tc.want {
+				t.Fatalf("count=%d rows=%d err=%v", cnt, len(rows), err)
 			}
 			for _, r := range rows {
 				if r.TaskID == nil || *r.TaskID != scope || tc.filter.Status != "" && r.Status != tc.filter.Status || tc.filter.DecisionSource != "" && r.DecisionSource != tc.filter.DecisionSource {
@@ -99,9 +101,10 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	slices.Reverse(expected)
 	var seen []int64
 	for page := 1; page <= 2; page++ {
-		rows, total, err := d.ListTaskInterceptsPage(scope, page, 2, filter)
-		if err != nil || total != 3 {
-			t.Fatalf("page %d total=%d err=%v", page, total, err)
+		pageRes, err := d.ListTaskInterceptsPage(scope, page, 2, filter)
+		rows, cnt := pageRes.Items, pageRes.Total
+		if err != nil || cnt != 3 {
+			t.Fatalf("page %d total=%d err=%v", page, cnt, err)
 		}
 		for _, r := range rows {
 			seen = append(seen, r.ID)
@@ -110,18 +113,21 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if !slices.Equal(seen, expected) {
 		t.Fatalf("unstable combined-filter pagination: got %v want %v", seen, expected)
 	}
-	rows, total, err := d.ListTaskInterceptsPage(scope, 3, 2, filter)
-	if err != nil || len(rows) != 0 || total != 3 {
-		t.Fatalf("empty page count=%d rows=%d err=%v", total, len(rows), err)
+	pageRes, err := d.ListTaskInterceptsPage(scope, 3, 2, filter)
+	rows, cnt := pageRes.Items, pageRes.Total
+	if err != nil || len(rows) != 0 || cnt != 3 {
+		t.Fatalf("empty page count=%d rows=%d err=%v", cnt, len(rows), err)
 	}
-	_, total, err = d.ListAllInterceptsPage(1, 100, filter)
-	if err != nil || total != baseline+4 {
-		t.Fatalf("global filter count=%d want=%d err=%v", total, baseline+4, err)
+	globalPage, err := d.ListAllInterceptsPage(1, 100, filter)
+	cnt = globalPage.Total
+	if err != nil || cnt != baseline+4 {
+		t.Fatalf("global filter count=%d want=%d err=%v", cnt, baseline+4, err)
 	}
 	// Values must remain SQL parameters even for direct store callers.
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Status: "denied' OR 1=1 --"})
-	if err != nil || total != 0 || len(rows) != 0 {
-		t.Fatalf("invalid value escaped filter: %d %v", total, err)
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Status: "denied' OR 1=1 --"})
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 0 || len(rows) != 0 {
+		t.Fatalf("invalid value escaped filter: %d %v", cnt, err)
 	}
 	// A rule's persisted source survives deletion of its associated rule.
 	_, err = d.Exec(`UPDATE intercept_pending SET decision_source='rule' WHERE task_id=$1 AND rule_id=$2`, scope, rule.ID)
@@ -131,9 +137,10 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if err = d.DeleteInterceptRule(rule.ID); err != nil {
 		t.Fatal(err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 100, InterceptApprovalFilter{DecisionSource: "rule"})
-	if err != nil || total != 12 {
-		t.Fatalf("deleted-rule source count=%d err=%v", total, err)
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 100, InterceptApprovalFilter{DecisionSource: "rule"})
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 12 {
+		t.Fatalf("deleted-rule source count=%d err=%v", cnt, err)
 	}
 	for _, r := range rows {
 		if r.RuleID != nil || r.DecisionSource != "rule" {
@@ -146,17 +153,20 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "example.test"})
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != searchID {
-		t.Fatalf("snapshot search total=%d rows=%d err=%v", total, len(rows), err)
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "example.test"})
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 1 || len(rows) != 1 || rows[0].ID != searchID {
+		t.Fatalf("snapshot search total=%d rows=%d err=%v", cnt, len(rows), err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "100%"})
-	if err != nil || total != 1 || len(rows) != 1 {
-		t.Fatalf("literal percent search total=%d rows=%d err=%v", total, len(rows), err)
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "100%"})
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 1 || len(rows) != 1 {
+		t.Fatalf("literal percent search total=%d rows=%d err=%v", cnt, len(rows), err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "#" + strconv.FormatInt(searchID, 10)})
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != searchID {
-		t.Fatalf("id search total=%d rows=%d err=%v", total, len(rows), err)
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{Search: "#" + strconv.FormatInt(searchID, 10)})
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 1 || len(rows) != 1 || rows[0].ID != searchID {
+		t.Fatalf("id search total=%d rows=%d err=%v", cnt, len(rows), err)
 	}
 	// 日期筛选按 UTC 日历日、两端都含：刚写入的那一条落在它自己的创建日期里，2099 年的范围
 	// 查不到它。原断言拿 2099-01-01 去查还要求命中，等于要求日期筛选不生效。
@@ -164,16 +174,18 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if err := d.QueryRow(`SELECT created_at::date::text FROM intercept_pending WHERE id=$1`, searchID).Scan(&createdDay); err != nil {
 		t.Fatal(err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{
 		Search: "example.test", CreatedFrom: createdDay, CreatedTo: createdDay,
 	})
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != searchID {
-		t.Fatalf("date search total=%d rows=%d err=%v", total, len(rows), err)
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 1 || len(rows) != 1 || rows[0].ID != searchID {
+		t.Fatalf("date search total=%d rows=%d err=%v", cnt, len(rows), err)
 	}
-	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{
+	pageRes, err = d.ListTaskInterceptsPage(scope, 1, 20, InterceptApprovalFilter{
 		Search: "example.test", CreatedFrom: "2099-01-01", CreatedTo: "2099-01-01",
 	})
-	if err != nil || total != 0 || len(rows) != 0 {
-		t.Fatalf("out-of-range date search total=%d rows=%d err=%v", total, len(rows), err)
+	rows, cnt = pageRes.Items, pageRes.Total
+	if err != nil || cnt != 0 || len(rows) != 0 {
+		t.Fatalf("out-of-range date search total=%d rows=%d err=%v", cnt, len(rows), err)
 	}
 }

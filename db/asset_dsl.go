@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // Expr is one leaf DSL clause.
@@ -85,11 +84,18 @@ type tok struct {
 	expr *Expr // set for tkField and tkBare
 }
 
+// isDSLSpace 判 DSL 的分隔空白。DSL 结构本身是 ASCII，这里刻意只认 ASCII 空白：
+// 按单字节 unicode.IsSpace(rune(s[i])) 判会把 UTF-8 续字节 0x85 / 0xA0 当成空白，
+// 在汉字中间把 token 切断，值停在续字节上还会生成非法 UTF-8 参数。
+func isDSLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
 func tokenize(s string) ([]tok, error) {
 	var tokens []tok
 	i := 0
 	for i < len(s) {
-		for i < len(s) && unicode.IsSpace(rune(s[i])) {
+		for i < len(s) && isDSLSpace(s[i]) {
 			i++
 		}
 		if i >= len(s) {
@@ -344,6 +350,12 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if op != "=" && op != "!=" && op != ">" && op != ">=" && op != "<" && op != "<=" {
 			return "", fmt.Errorf("字段 %s 不支持运算符 %s", f, e.Op)
 		}
+		// != 是「排除」语义：列值为 NULL 时 col <> $n 结果是 NULL、被 WHERE 丢弃，
+		// 于是「没填这个字段」的行会被静默漏掉。补 IS NULL 分支。
+		if op == "!=" {
+			p := b.next(n)
+			return fmt.Sprintf("(%s IS NULL OR %s <> %s)", col, col, p), nil
+		}
 		return fmt.Sprintf("%s %s %s", col, op, b.next(n)), nil
 	}
 
@@ -370,7 +382,10 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			// 排除语义：NULL 列上 col NOT ILIKE … 的结果是 NULL，会被 WHERE 丢弃，
+			// 「没标题」的资产就从「排除 x」的结果里消失。按空串处理（与
+			// assets.go 里 COALESCE(page_title,'') 的读侧惯例一致）。
+			return "COALESCE(" + col + ",'') NOT ILIKE " + b.next("%"+e.Value+"%"), nil
 		default:
 			return "", fmt.Errorf("字符串字段 %s 不支持运算符 %s", f, e.Op)
 		}
@@ -451,7 +466,7 @@ func readToken(s string, pos int) (string, int) {
 		return val, i
 	}
 	i := pos
-	for i < len(s) && !unicode.IsSpace(rune(s[i])) && s[i] != '(' && s[i] != ')' {
+	for i < len(s) && !isDSLSpace(s[i]) && s[i] != '(' && s[i] != ')' {
 		i++
 	}
 	return s[pos:i], i

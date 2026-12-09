@@ -227,7 +227,7 @@ func TestCreateTaskRejectsInvalidNoResultSeverity(t *testing.T) {
 	}
 }
 
-// noResultDueTask 建一个无成果检查点已经到期的运行中任务（实际跑了 60 秒，检查点设在 60 秒）。
+// noResultDueTask 建一个无成果检查点已经到期的运行中任务。
 func noResultDueTask(t *testing.T, m *Manager) (*Task, int64) {
 	t.Helper()
 	task, err := m.CreateTaskWithOptions("checkpoint test", "goal", db.TaskCreateOptions{NoResultSeconds: 60})

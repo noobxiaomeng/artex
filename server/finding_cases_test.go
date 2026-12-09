@@ -46,7 +46,7 @@ func testCaseServer(t *testing.T) (*Server, int64, []int64) {
 func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 	s, _, _ := testCaseServer(t)
 	pg := s.m.pg
-	for _, flag := range []string{"finding_case_tools_v1", "finding_case_tools_v2_review", "finding_case_tools_v3_review"} {
+	for _, flag := range []string{"finding_case_tools_v1", "finding_case_tools_v2_review", "finding_case_tools_v3_review", "finding_case_tools_v4_auto_merge", "finding_case_tools_v4_conservative_merge"} {
 		value, exists, err := pg.GetSetting(flag)
 		if err != nil {
 			t.Fatal(err)
@@ -95,9 +95,11 @@ func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for flag, value := range map[string]bool{
-				"finding_case_tools_v1":        tc.v1,
-				"finding_case_tools_v2_review": tc.v2,
-				"finding_case_tools_v3_review": false,
+				"finding_case_tools_v1":                    tc.v1,
+				"finding_case_tools_v2_review":             tc.v2,
+				"finding_case_tools_v3_review":             false,
+				"finding_case_tools_v4_conservative_merge": false,
+				"finding_case_tools_v4_auto_merge":         false,
 			} {
 				if value {
 					if err := pg.SetSetting(flag, "true"); err != nil {
@@ -130,7 +132,7 @@ func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 					t.Fatalf("description/schema not refreshed: %+v", row)
 				}
 			}
-			for _, flag := range []string{"finding_case_tools_v2_review", "finding_case_tools_v3_review"} {
+			for _, flag := range []string{"finding_case_tools_v2_review", "finding_case_tools_v3_review", "finding_case_tools_v4_conservative_merge"} {
 				if value, _, err := pg.GetSetting(flag); err != nil || value != "true" {
 					t.Fatalf("migration flag %s not saved: %q, %v", flag, value, err)
 				}
@@ -141,7 +143,7 @@ func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 				}
 			}
 			// A refresh retry must not replay a completed legacy binding migration.
-			if err := pg.SetSetting("finding_case_tools_v3_review", "false"); err != nil {
+			if err := pg.SetSetting("finding_case_tools_v4_conservative_merge", "false"); err != nil {
 				t.Fatal(err)
 			}
 			s.seedFindingCaseTools()
@@ -568,4 +570,152 @@ func TestFindingCaseSRCExportExcludesGatedMembers(t *testing.T) {
 	if !sawRejected {
 		t.Fatal("plain export unexpectedly dropped a member")
 	}
+}
+func TestSeedFindingCaseToolsPreservesHumanReview(t *testing.T) {
+	s, task, ids := testCaseServer(t)
+	pg := s.m.pg
+	for _, flag := range []string{"finding_case_tools_v1", "finding_case_tools_v2_review", "finding_case_tools_v3_review", "finding_case_tools_v4_auto_merge", "finding_case_tools_v4_conservative_merge"} {
+		old, exists, err := pg.GetSetting(flag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pg.SetSetting(flag, "false"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if exists {
+				_ = pg.SetSetting(flag, old)
+			} else {
+				_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, flag)
+			}
+		})
+	}
+	if err := pg.SetSetting("finding_case_tools_v4_auto_merge", "true"); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := pg.SuggestFindingCase(t.Context(), task, ids[:2], "same parameter", "root cause unconfirmed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.seedFindingCaseTools()
+	row, err := pg.GetTool("suggest_finding_merge")
+	if err != nil || row == nil {
+		t.Fatalf("suggestion tool disappeared: %v", err)
+	}
+	if !row.Enabled {
+		t.Fatal("legacy auto-merge migration left the human-review tool disabled")
+	}
+	if !strings.Contains(row.Description, "待人工确认") {
+		t.Fatalf("suggestion tool lost human-review boundary: %q", row.Description)
+	}
+	var state string
+	if err := pg.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("pending suggestion was discarded: state=%q err=%v", state, err)
+	}
+}
+
+func TestSeedFindingCaseToolsLegacyAutoMissingToolDoesNotCompleteMigration(t *testing.T) {
+	s, _, _ := testCaseServer(t)
+	pg := s.m.pg
+	for _, flag := range []string{"finding_case_tools_v4_auto_merge", "finding_case_tools_v4_conservative_merge"} {
+		old, exists, err := pg.GetSetting(flag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if exists {
+				_ = pg.SetSetting(flag, old)
+			} else {
+				_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, flag)
+			}
+		})
+	}
+	if err := pg.SetSetting("finding_case_tools_v4_auto_merge", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='finding_case_tools_v4_conservative_merge'`); err != nil {
+		t.Fatal(err)
+	}
+	oldTool, err := pg.GetTool("suggest_finding_merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldTool == nil {
+			_, _ = pg.Exec(`DELETE FROM tools WHERE key='suggest_finding_merge'`)
+			return
+		}
+		bindings, _ := json.Marshal(oldTool.Agents)
+		_ = pg.UpsertToolForce(oldTool.Key, oldTool.Description, oldTool.Schema, bindings)
+		_ = pg.UpdateTool(oldTool.Key, oldTool.Description, oldTool.Schema, bindings, oldTool.Enabled)
+	})
+	if _, err := pg.Exec(`DELETE FROM tools WHERE key='suggest_finding_merge'`); err != nil {
+		t.Fatal(err)
+	}
+	s.seedFindingCaseTools()
+	if value, _, err := pg.GetSetting("finding_case_tools_v4_conservative_merge"); err != nil || value == "true" {
+		t.Fatalf("missing suggestion row must not complete migration: %q, %v", value, err)
+	}
+}
+
+func TestReviewFindingCasesAutoModeRequiresNoManualSelection(t *testing.T) {
+	s, task, ids := testCaseServer(t)
+	// Add a second task with only 1 finding; auto-merge must skip single-finding tasks.
+	singleTask, err := s.m.pg.CreateTask("single finding task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM findings WHERE task_id=$1`, singleTask.ID)
+		_ = s.m.pg.DeleteTask(singleTask.ID)
+	})
+	if _, err := s.m.pg.AddFinding(singleTask.ID, 0, "XSS", "only one", "low", "s", "p", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep, err := s.m.pg.GetAgentByKey("reporter"); err != nil {
+		t.Fatal(err)
+	} else if rep == nil {
+		if _, err := s.m.pg.CreateAgent("reporter", "报告撰写", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// This case exercises the no-model preflight. Isolate it from global bindings
+	// left by unrelated fixtures, then restore the previous binding on cleanup.
+	rep, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || rep == nil {
+		t.Fatalf("reporter unavailable: %v", err)
+	}
+	if err := s.m.pg.SetAgentLLMProfile("reporter", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.m.pg.SetAgentLLMProfile("reporter", rep.LLMProfileID); err != nil {
+			t.Error(err)
+		}
+	})
+	s.m.tasks = map[string]*Task{
+		strconv.FormatInt(task, 10):          {ID: strconv.FormatInt(task, 10), Description: "case server", Goal: "goal"},
+		strconv.FormatInt(singleTask.ID, 10): {ID: strconv.FormatInt(singleTask.ID, 10), Description: "single", Goal: "goal"},
+	}
+	s.ctx = t.Context()
+	s.chatBusy = map[string]bool{}
+	s.triggerCfg = map[string]triggerBehavior{}
+	s.triggerQ = map[string][]triggeredRun{}
+	s.triggerActive = map[string]int{}
+	// Without an LLM ref, reviewFindingCases must return 409 even in auto mode (not 400 "请选择1至200条").
+	req := httptest.NewRequest("POST", "/api/exploration/finding-case-review", strings.NewReader(`{}`))
+	w := httptest.NewRecorder()
+	s.reviewFindingCases(w, req)
+	if w.Code != 409 {
+		t.Fatalf("expected 409 (no LLM ref, bypassing manual selection check), got %d: %s", w.Code, w.Body.String())
+	}
+	// Invalid case_id still returns 400.
+	req = httptest.NewRequest("POST", "/api/exploration/finding-case-review", strings.NewReader(`{"case_id":"bad"}`))
+	w = httptest.NewRecorder()
+	s.reviewFindingCases(w, req)
+	if w.Code != 400 {
+		t.Fatalf("expected 400 for invalid case_id, got %d: %s", w.Code, w.Body.String())
+	}
+	_ = ids
 }

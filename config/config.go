@@ -4,10 +4,13 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -100,13 +103,30 @@ func Path() string {
 // Load reads and parses the config file. A missing/unreadable file yields a zero
 // Config (so callers fall back to defaults) rather than an error.
 func Load() Config {
-	var c Config
-	b, err := os.ReadFile(Path())
-	if err != nil {
-		return c
-	}
-	_ = json.Unmarshal(b, &c)
+	c, _ := LoadChecked()
 	return c
+}
+
+// LoadChecked is Load plus the distinction between "there is no config file" and
+// "the config file is there but cannot be used".
+//
+// 以前 Load 把 Unmarshal 的错误丢掉，一份写坏的 config.json（例如安装脚本把带引号
+// 的口令直接插进未转义的 heredoc）只表现为「未找到数据库配置」，用户看不出真正的原因。
+// 文件不存在仍然返回零值 + nil（这是正常路径：只用环境变量部署）。
+func LoadChecked() (Config, error) {
+	var c Config
+	path := Path()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return c, nil
+		}
+		return c, fmt.Errorf("读取配置文件 %s 失败：%w", path, err)
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return c, fmt.Errorf("配置文件 %s 解析失败（JSON 格式有误）：%w", path, err)
+	}
+	return c, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -181,7 +201,12 @@ func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
 		return v, "环境变量 ARTEX_PG_DSN", nil
 	}
-	db := Load().Database
+	cfg, err := LoadChecked()
+	if err != nil {
+		// 文件在但读不了 / 解析不了：把真正的原因带出来，不要退化成「未找到数据库配置」。
+		return "", "", err
+	}
+	db := cfg.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
 		return d, "配置文件 " + Path() + " (database.dsn)", nil
 	}
@@ -221,15 +246,70 @@ func (d Database) buildDSN() string {
 }
 
 // String is a redacted view of the resolved DSN (password masked) for logging.
+//
+// 两种写法都处理：
+//   - URL 形态（postgres://user:pass@host/db）：走 url.Parse 打码；
+//   - libpq 关键字值对形态（host=… password=…）：走正则遮码。
+//
+// 先尝试 url.Parse：成功且是 URL 形态（有 scheme）就走 URL 打码；只有「解析失败」
+// 或「解析出来没有 scheme」（说明是 libpq 形态）才走关键字形态。不能先检测
+// `host=` / `password=`——URL 的查询参数里也可能有这两个键（`?host=/var/run/postgresql`）。
 func Redact(dsn string) string {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return dsn
-	}
-	if u.User != nil {
-		if _, hasPw := u.User.Password(); hasPw {
-			u.User = url.UserPassword(u.User.Username(), "****")
+	if err == nil && u.Scheme != "" {
+		// URL 形态：打码 userinfo。
+		if u.User != nil {
+			if _, hasPw := u.User.Password(); hasPw {
+				u.User = url.UserPassword(u.User.Username(), "****")
+			}
 		}
+		// pgx 会把 URL 查询键并入连接设置；?password= 也是一条真实口令入口。
+		return redactKeywordDSN(u.String())
 	}
-	return fmt.Sprintf("%s", u.String())
+	// 解析失败或没有 scheme：先试 URL 形态（含 :// 且有 @），再按 libpq 关键字形态处理。
+	if masked, ok := redactURLLike(dsn); ok {
+		return masked
+	}
+	return redactKeywordDSN(dsn)
+}
+
+// redactURLLike 对「含 :// 且有 @」的 URL 形态做 userinfo 打码（用于 url.Parse 失败的兜底）。
+func redactURLLike(s string) (string, bool) {
+	i := strings.Index(s, "://")
+	if i < 0 {
+		return s, false
+	}
+	rest := s[i+3:]
+	// @ 只可能属于 userinfo 的 authority 段；不要扫查询串或 fragment 里的 @。
+	end := strings.IndexAny(rest, "/?#")
+	authority := rest
+	if end >= 0 {
+		authority = rest[:end]
+	}
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		return s, false
+	}
+	return redactKeywordDSN(s[:i+3] + "****" + rest[at:]), true
+}
+
+var redactPasswordRe = regexp.MustCompile(`(?i)(password\s*=\s*)('((?:[^'\\]|\\.)*)'|"((?:[^"'\\]|\\.)*)"|[^\s&]+)`)
+
+// redactKeywordDSN 对 libpq 关键字值对形态做打码（password=…）。
+func redactKeywordDSN(s string) string {
+	return redactPasswordRe.ReplaceAllStringFunc(s, func(m string) string {
+		eq := strings.Index(m, "=")
+		if eq < 0 {
+			return m
+		}
+		prefix := m[:eq+1]
+		rest := m[eq+1:]
+		if strings.HasPrefix(rest, "'") && strings.HasSuffix(rest, "'") {
+			return prefix + "'****'"
+		}
+		if strings.HasPrefix(rest, `"`) && strings.HasSuffix(rest, `"`) {
+			return prefix + `"****"`
+		}
+		return prefix + "****"
+	})
 }

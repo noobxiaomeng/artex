@@ -5,11 +5,11 @@ import "testing"
 // 锚定表回归：只压不抬、命中序、表外类别不动。
 func TestCapSeverity(t *testing.T) {
 	cases := []struct {
-		name     string
+		name      string
 		vulnclass string
-		model    string
-		want     string
-		wantHit  bool
+		model     string
+		want      string
+		wantHit   bool
 	}{
 		{"验证码类虚高压回", "认证缺陷 / 无频控在线口令猜测（验证码缺失）", "medium", "low", true},
 		{"验证码绕走medium组", "登录验证码绕过（OCR 自动识别）", "high", "medium", true},

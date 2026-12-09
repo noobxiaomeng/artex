@@ -95,3 +95,35 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 		t.Errorf("limit = %v, want 9 (no override)", seen["limit"])
 	}
 }
+
+// TestDecorateToolNullInputWithDefaults：模型把整个入参发成字面量 null 时，
+// json.Unmarshal("null", &m) 会把非 nil map 置成 nil，随后写缺省值会 panic
+// （assignment to entry in nil map），被 guardPanic 兜成一条 tool_error、工具不执行。
+func TestDecorateToolNullInputWithDefaults(t *testing.T) {
+	var seen json.RawMessage
+	base := actool.Build(actool.Spec{
+		Name: "probe", Description: "orig",
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			seen = in
+			return actool.Text("ok"), nil
+		},
+	})
+	schema := map[string]any{"type": "object", "properties": map[string]any{
+		"limit": map[string]any{"type": "integer", "description": "n", "default": float64(3)},
+	}}
+	dec := DecorateTool(base, "new desc", schema)
+	res, err := dec.Call(context.Background(), json.RawMessage(`null`), nil)
+	if err != nil {
+		t.Fatalf("字面量 null 不该让工具失败：%v", err)
+	}
+	if res.IsError {
+		t.Fatalf("字面量 null 不该回 tool_error：%q", res.Flatten())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(seen, &got); err != nil {
+		t.Fatalf("handler 拿到的入参不是 JSON 对象：%v (%s)", err, seen)
+	}
+	if got["limit"] != float64(3) {
+		t.Fatalf("缺省值没注入：%v", got)
+	}
+}

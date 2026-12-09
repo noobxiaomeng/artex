@@ -12,6 +12,7 @@ import { findingEventLine } from "@/lib/finding-events";
 import { statusMeta, toneClasses } from "@/lib/status";
 import type { FindingEvent } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" });
 
@@ -44,23 +45,25 @@ export function FindingTimeline({ findingId }: { findingId: string }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-sm">时间线</CardTitle>
-        <CardDescription>这条漏洞从登记到现在发生的事：证据回验、复测结论、处置状态的变化。</CardDescription>
+        <CardTitle className="text-sm"><UIText message="supplement.timeline" /></CardTitle>
+        <CardDescription><UIText message="supplement.timelineDescription" /></CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4" aria-busy={error ? undefined : items === null}>
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>
-              时间线读取失败：{error}
+
+              <UIText message="supplement.timelineLoadFailed" />{error}
               <Button variant="outline" size="sm" onClick={() => void load()}>
-                重试
+
+                <UIText message="screen.b8784c8dd5636f" />
               </Button>
             </AlertDescription>
           </Alert>
         ) : null}
         {!error && items === null ? (
           <div className="flex flex-col gap-3" aria-live="polite">
-            <span className="sr-only">正在读取时间线…</span>
+            <span className="sr-only"><UIText message="supplement.loadingTimeline" /></span>
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
           </div>
@@ -68,8 +71,8 @@ export function FindingTimeline({ findingId }: { findingId: string }) {
         {!error && items?.length === 0 ? (
           <Empty>
             <EmptyHeader>
-              <EmptyTitle>还没有记录</EmptyTitle>
-              <EmptyDescription>上报后核对过证据、做过复测或改过处置状态，都会记在这里。</EmptyDescription>
+              <EmptyTitle><UIText message="supplement.noRecordsYet" /></EmptyTitle>
+              <EmptyDescription><UIText message="supplement.timelineEmptyHint" /></EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : null}

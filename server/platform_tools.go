@@ -95,6 +95,9 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			if strings.TrimSpace(a.Description) == "" {
 				return actool.Errorf("description 必填"), nil
 			}
+			if err := validSkillFrontmatterText(a.Description); err != nil {
+				return actool.Errorf("description " + err.Error()), nil
+			}
 			path := filepath.Join(s.skillDir, a.Name)
 			if _, err := os.Stat(path); err == nil {
 				return actool.Errorf("skill 已存在: " + a.Name), nil
@@ -102,10 +105,21 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			if err := os.MkdirAll(path, 0o755); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			// frontmatter 走 YAML 编码器：%s 裸拼时 description 里的 ": "、" #"、
+			// 换行会让整块 frontmatter 解析失败（描述与 mcps 声明静默失效），换行
+			// 还能注入伪造的 `mcps:` 行解锁本该被档位 gate 的 MCP 服务器
+			// （审计 go-server-6-k7 / go-server-9-k1）。
+			front, ferr := renderSkillFrontmatter([]skillFrontmatterField{
+				{Key: "name", Value: a.Name},
+				{Key: "description", Value: a.Description},
+			})
+			if ferr != nil {
+				_ = os.RemoveAll(path)
+				return actool.Errorf(ferr.Error()), nil
+			}
 			var b strings.Builder
 			b.WriteString("---\n")
-			fmt.Fprintf(&b, "name: %s\n", a.Name)
-			fmt.Fprintf(&b, "description: %s\n", a.Description)
+			b.WriteString(front)
 			b.WriteString("---\n")
 			if strings.TrimSpace(a.Instructions) != "" {
 				b.WriteString(a.Instructions)
@@ -149,6 +163,15 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			full := filepath.Join(skillPath, clean)
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			// 覆盖 SKILL.md 时先验 frontmatter 能解析：模型写坏的头部会让 norma 解析
+			// 失败、整块字段留空（描述与 mcps 声明静默失效），比直接报错更难查
+			// （审计 go-server-6-k7 / go-server-9-k1）。判据按 NTFS 的等价写法归一
+			// （大小写 / 尾随空格与点），否则 file="skill.md" 就绕过了。
+			if isSkillMainFile(clean) {
+				if err := validateSkillFrontmatterText(a.Content); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 			}
 			if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -210,6 +233,9 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
 				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
 			}
+			if err := validateHTTPToolProxy(a.Kind, a.Exec); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
 				return actool.Errorf("该 key 已存在: " + a.Key), nil
 			}
@@ -235,6 +261,9 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 			}
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
 				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+			}
+			if err := validateHTTPToolProxy(a.Kind, a.Exec); err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,9 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/httpidentity"
+	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -43,6 +47,48 @@ type customToolReq struct {
 
 var reToolKey = reAgentKey // 同 agent key 规则:小写字母开头 + 小写字母/数字/下划线
 
+// validateHTTPToolProxy rejects an http tool whose exec.proxy cannot be used as a
+// proxy URL. Saving one would let the runtime fall back to a direct connection
+// while the operator believes it is proxied (audit go-server-2-k7), so the bad
+// value is refused at save time.
+//
+// 判据与运行时（httpProxyTransport 的 url.Parse + http.ProxyURL）一致，而不是
+// traffic.ValidateProxyURL：后者不收 socks5h，而 http 工具的传输层是支持的
+// （repeater_test.go 的 TestRepeaterProxyTransportConstruction 钉着 socks5h）。
+// 保存期校验比运行时更严会把一个本来能用的配置挡在门外。
+func validateHTTPToolProxy(kind string, execRaw json.RawMessage) error {
+	if kind != "http" || len(execRaw) == 0 {
+		return nil
+	}
+	var spec struct {
+		Proxy string `json:"proxy"`
+	}
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		return fmt.Errorf("exec 规格格式无效: %w", err)
+	}
+	proxyStr := strings.TrimSpace(spec.Proxy)
+	if proxyStr == "" {
+		return nil
+	}
+	u, err := url.Parse(proxyStr)
+	if err != nil {
+		// 不把 url.Parse 的原始错误回给调用方：它的报错串里带完整代理地址，口令
+		// 里有空格时连打码都做不到（审计 go-server-11-k2 复审）。
+		return fmt.Errorf("代理配置无效: 代理地址格式无效（须为 http://、https:// 或 socks5:// 开头，地址里不能有空格）")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	case "":
+		return fmt.Errorf("代理配置无效: 缺少协议（用 http://、https:// 或 socks5://）")
+	default:
+		return fmt.Errorf("代理配置无效: 不支持的代理协议 %q（用 http、https、socks5 或 socks5h）", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("代理配置无效: 缺少主机地址")
+	}
+	return nil
+}
+
 func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -64,6 +110,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
+		return
+	}
+	if err := validateHTTPToolProxy(req.Kind, req.Exec); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
@@ -106,6 +156,10 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
+		return
+	}
+	if err := validateHTTPToolProxy(req.Kind, req.Exec); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
@@ -160,7 +214,19 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	tc := &actool.ToolContext{WorkingDir: s.m.dir, BaseEnv: agent.ShellChildEnv(nil, nil)} // run in the project dir, like a real call
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && (req.Kind == "command" || req.Kind == "script") {
+		ephemeralTarget := sandbox.Target{Scope: sandbox.ScopeEphemeral, OwnerID: fmt.Sprintf("dryrun-%d", time.Now().UnixNano())}
+		ctx = sandbox.WithTarget(ctx, ephemeralTarget)
+		tc.WorkingDir = mgr.Config().LocalRootFor(ephemeralTarget)
+		tc.Env = mgr.ProxyEnv(s.m.traffic != nil)
+		defer func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rcancel()
+			_ = mgr.Remove(rctx, ephemeralTarget)
+			_ = os.RemoveAll(mgr.Config().LocalRootFor(ephemeralTarget))
+		}()
+	}
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -340,21 +406,36 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 // ---------- command:渲染命令 → 复用 Bash 底层 run ----------
 
 func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
+	if tc == nil {
+		tc = &actool.ToolContext{}
+	}
+	if tc.BaseEnv == nil {
+		// 所有调用方都必须从白名单环境起子进程，含以后新增的直接调用。
+		tc.BaseEnv = agent.ShellChildEnv(nil, nil)
+	}
 	var spec commandExec
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command 为空"), nil
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
-	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
-	if spec.TimeoutMs > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
-		defer cancel()
+	// 复用受资源上限保护的 Bash 底层 run：自动继承安全 floor / 内存与超时限制 /
+	// 代理 env / 输出溢出。spec.TimeoutMs 必须透传，避免被 Bash 默认 120s 静默截断。
+	bashIn, _ := json.Marshal(bashToolInput(cmd, spec.TimeoutMs))
+	return commandToolBash(ctx, bashIn, tc)
+}
+
+// commandToolBash 是命令型自定义工具真正执行命令的入口（默认就是 Bash 工具）。
+var commandToolBash = func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	return toolguard.NewBash().Call(ctx, in, tc)
+}
+
+func bashToolInput(cmd string, timeoutMs int) map[string]any {
+	payload := map[string]any{"command": cmd}
+	if timeoutMs > 0 {
+		payload["timeout_ms"] = timeoutMs
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	return payload
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -365,10 +446,6 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
 	}
-	interp := s.pythonInterpreter()
-	if interp == "" {
-		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
-	}
 	workDir := s.m.dir
 	var base, sessionEnv []string
 	if tc != nil {
@@ -378,20 +455,51 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		sessionEnv = tc.Env
 		base = tc.BaseEnv
 	}
-	// 环境与 Bash 工具同一口径：白名单基底（没给就用当前进程的白名单）+ 会话要叠的变量，不继承平台进程的全量环境。
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, agent.ShellChildEnv(base, sessionEnv), timeoutOr(spec.TimeoutMs, 120000))
+	// 环境与 Bash 工具同一口径：白名单基底 + 会话要叠的变量，不继承平台进程全量环境。
+	env := agent.ShellChildEnv(base, sessionEnv)
+	timeout := toolguard.FromEnv().ResolveTimeout(spec.TimeoutMs)
+	var (
+		body string
+		err  error
+	)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		body, err = execPythonSandbox(ctx, mgr, key, spec.Code, params, workDir, env, timeout)
+	} else {
+		interp := s.pythonInterpreter()
+		if interp == "" {
+			return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
+		}
+		body, err = execPython(ctx, interp, key, spec.Code, params, workDir, env, timeout)
+	}
 	if err != nil {
-		return actool.Errorf(maskSecrets(err.Error())), nil
+		out := actool.Capture(tc, body)
+		if out != "" {
+			out += "\n\n"
+		}
+		return actool.Errorf(out + maskSecrets(err.Error())), nil
 	}
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
-// returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
-// env 是子进程的整份环境（调用方用 agent.ShellChildEnv 拼：白名单基底 + 本次要叠的变量）。
-// 执行者沙箱（Linux）：这里不经 SDK 的 Bash 钩子，argv 要交给 wrapExecArgv 才关得进去。
+// returns combined stdout+stderr (with a timeout/exit note). env 是子进程整份环境。
+// 执行者沙箱（Linux）：argv 交给 wrapExecArgv，保持与 SDK Bash 同一收口。
 var wrapExecArgv = agent.WrapExecArgv
+
+// toolguardConfig translates the host's live SDK limits into the upstream
+// subprocess runner. The foreground deadline remains owned by runCtx; a
+// background lifetime must not be applied to this one-shot script.
+func toolguardConfig() toolguard.Config {
+	limits := agent.ResourceLimits()
+	return toolguard.Config{
+		MemoryLimitMB:  int(limits.MemoryLimitBytes >> 20),
+		Timeout:        limits.ForegroundTimeout,
+		PollInterval:   limits.PollInterval,
+		Grace:          limits.Grace,
+		MaxOutputBytes: toolguard.DefaultMaxOutputBytes,
+	}
+}
 
 func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, env []string, timeout time.Duration) (string, error) {
 	toolsDir := filepath.Join(workDir, ".tools")
@@ -413,8 +521,9 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	argv := wrapExecArgv(workDir, []string{interp, tmp})
-	c := exec.CommandContext(runCtx, argv[0], argv[1:]...)
+	c := exec.Command(argv[0], argv[1:]...)
 	c.Dir = workDir
+	actool.SetDetached(c)
 	if env == nil {
 		// 没给环境就用执行者 shell 的白名单：exec.Cmd 的 nil 环境是「全量继承」，不能让调用方漏传就漏出去。
 		env = agent.ShellChildEnv(nil, nil)
@@ -427,12 +536,83 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	}
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
-	out, err := c.CombinedOutput()
-	body := string(out)
-	if runCtx.Err() == context.DeadlineExceeded {
-		body += "\n... [超时终止] ..."
-	} else if err != nil {
-		body += "\n[exit: " + err.Error() + "]"
+	res := toolguard.Run(runCtx, toolguardConfig(), c)
+	body := res.Output
+	if res.OutputTruncated {
+		body += "\n\n[output truncated at capture limit]"
+	}
+	if res.MemoryKilled {
+		return body, errors.New(toolguard.FormatMemoryKilled(res.PeakMemoryBytes, res.MemoryLimitBytes, res.KilledByCgroup))
+	}
+	if res.TimedOut {
+		return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+	}
+	if res.Err != nil {
+		return body, fmt.Errorf("[exit: %w]", res.Err)
+	}
+	return body, nil
+}
+
+// execPythonSandbox runs a script in the target's own workspace and bounded
+// execution environment; the caller supplies the whitelisted environment.
+func execPythonSandbox(ctx context.Context, mgr *sandbox.Manager, key, code string, params map[string]any, workDir string, env []string, timeout time.Duration) (string, error) {
+	target, ok := sandbox.TargetFrom(ctx)
+	if !ok {
+		target = sandbox.Target{Scope: sandbox.ScopeEphemeral, OwnerID: fmt.Sprintf("script-%d", time.Now().UnixNano())}
+		defer func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = mgr.Remove(rctx, target)
+			_ = os.RemoveAll(mgr.Config().LocalRootFor(target))
+		}()
+	}
+	hostRoot := mgr.Config().LocalRootFor(target)
+	if _, within := sandbox.CheckPathWithinRoot(hostRoot, workDir); !within {
+		workDir = hostRoot
+	}
+	toolsDir := filepath.Join(workDir, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o777); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(toolsDir, key+"-*.py")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.WriteString(code); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(tmp, 0o644)
+	env = append([]string{}, env...)
+	for k, v := range params {
+		if sv, ok := scalarStr(v); ok {
+			env = append(env, "TOOL_"+strings.ToUpper(k)+"="+sv)
+		}
+	}
+	pj, _ := json.Marshal(params)
+	res := mgr.Exec(ctx, target, sandbox.ExecSpec{
+		Cmd:         []string{"python3", sandbox.HostToContainerPath(hostRoot, tmp)},
+		WorkDir:     sandbox.HostToContainerPath(hostRoot, workDir),
+		Env:         env,
+		Stdin:       pj,
+		Timeout:     timeout,
+		MaxOutput:   toolguard.FromEnv().MaxOutputBytes,
+		KillOnAbort: true,
+	})
+	body := res.Output
+	if res.OutputTruncated {
+		body += "\n\n[output truncated at capture limit]"
+	}
+	if res.TimedOut {
+		return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+	}
+	if res.Err != nil {
+		return body, fmt.Errorf("[exit: %w]", res.Err)
 	}
 	return body, nil
 }
@@ -460,11 +640,18 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if err != nil {
 		return actool.Errorf(maskSecrets(err.Error())), nil
 	}
+	httpidentity.Apply(req)
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	tr, terr := s.httpProxyTransport(spec)
+	if terr != nil {
+		// 代理串解析不了就报错，不落到直连：operator 以为走了代理、实际裸奔出去
+		// 是最坏的失败方式（审计 go-server-2-k7）。
+		return actool.Errorf("代理配置无效: " + maskSecrets(terr.Error())), nil
+	}
+	if tr != nil {
 		client.Transport = tr
 	}
 	resp, err := client.Do(req)
@@ -483,7 +670,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+//
+// A proxy string that cannot be parsed is an error, never a silent fallback to a
+// direct connection: the operator configured a proxy and must not get a bare
+// request without knowing (audit go-server-2-k7).
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
@@ -500,11 +691,13 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		}
 	}
 	if proxyStr == "" {
-		return nil
+		return nil, nil
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil
+		// 不把 url.Parse 的原始错误往下传：它的报错串带完整代理地址，口令里有空格
+		// 时连打码都做不到（审计 go-server-11-k2 复审）。
+		return nil, fmt.Errorf("代理地址格式无效（须为 http://、https:// 或 socks5:// 开头，地址里不能有空格）")
 	}
 	// Go 1.26+ supports http/https/socks5/socks5h in ProxyURL directly,
 	// including proxy userinfo. Keep one code path so existing HTTP tool
@@ -518,7 +711,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 			}
 		}
 	}
-	return tr
+	return tr, nil
 }
 
 // ---------- helpers ----------
@@ -529,12 +722,14 @@ func identity(s string) string { return s }
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
+// 单遍替换：所有 {k} 一次扫完，插进去的文本不再被别的参数重扫——否则参数值里的字面 {other} 会被替换成
+// 另一个参数的值，模型只要在参数里写占位符就能闭合已加的引号、执行任意命令。
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
+	pairs := make([]string, 0, len(params)*2)
 	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+		pairs = append(pairs, "{"+k+"}", quote(valToStr(v)))
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(tmpl)
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

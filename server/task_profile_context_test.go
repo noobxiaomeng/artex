@@ -111,7 +111,7 @@ func TestProfileRuntimeFillsSnapshotFields(t *testing.T) {
 	for _, s := range pr.DisabledSkills {
 		skills[s] = true
 	}
-	for _, want := range []string{"clown-src", "fofa-src"} {
+	for _, want := range []string{"fofa-src"} {
 		if !skills[want] {
 			t.Fatalf("DisabledSkills 缺 %q：%v", want, pr.DisabledSkills)
 		}

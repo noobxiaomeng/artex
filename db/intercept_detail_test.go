@@ -30,7 +30,7 @@ func TestInterceptDetails(t *testing.T) {
 			t.Fatalf("legacy: %+v %v", got, err)
 		}
 		create(t, &InterceptAudit{UserMessage: "snapshot-only-marker", InitialAction: "ask"})
-		items, err := d.ListTaskIntercepts("approval-detail-test")
+		items, err := d.ListTaskIntercepts("approval-detail-test", PendingInterceptListCap)
 		if err != nil {
 			t.Fatal(err)
 		}

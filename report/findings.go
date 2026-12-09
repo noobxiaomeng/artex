@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -19,7 +20,7 @@ import (
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
+		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
 		if ri != rj {
 			return ri < rj // sevRank 越小越严重
 		}
@@ -46,7 +47,11 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	// 摘要:各严重等级计数。
 	counts := map[string]int{}
 	for _, f := range items {
-		counts[f.Severity]++
+		sev := f.Severity
+		if sev == "" {
+			sev = "unassessed"
+		}
+		counts[sev]++
 	}
 	b.WriteString("## 摘要\n\n")
 	b.WriteString("| 严重等级 | 数量 |\n| --- | --- |\n")
@@ -79,6 +84,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		fmt.Fprintf(&b, "- **发现时间**：%s\n\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
 		if s := strings.TrimSpace(f.Summary); s != "" {
 			fmt.Fprintf(&b, "%s\n\n", s)
+		}
+		if rm := strings.TrimSpace(f.Remark); rm != "" {
+			fmt.Fprintf(&b, "**备注：**\n\n%s\n\n", rm)
 		}
 		if e := strings.TrimSpace(f.Evidence); e != "" {
 			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
@@ -123,6 +131,9 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	if s := strings.TrimSpace(f.Summary); s != "" {
 		fmt.Fprintf(&b, "## 概述\n\n%s\n\n", s)
 	}
+	if rm := strings.TrimSpace(f.Remark); rm != "" {
+		fmt.Fprintf(&b, "## 备注\n\n%s\n\n", rm)
+	}
 	if e := strings.TrimSpace(f.Evidence); e != "" {
 		fmt.Fprintf(&b, "## 证据\n\n```\n%s\n```\n\n", e)
 	}
@@ -154,9 +165,44 @@ func FindingFilename(f *db.DBFinding) string {
 	// 防御性:再剥一层路径,杜绝 zip slip。
 	name = path.Base(name)
 	if len(name) > 120 {
-		name = name[:120]
+		// Keep the ID suffix and back up to a valid UTF-8 rune boundary.
+		suffix := ""
+		if f.ExportCaseID == 0 {
+			if i := strings.LastIndexByte(name, '_'); i > 0 {
+				suffix = name[i:]
+				name = name[:i]
+			}
+		}
+		budget := max(0, 120-len(suffix))
+		for len(name) > budget {
+			_, n := utf8.DecodeLastRuneInString(name)
+			name = name[:len(name)-n]
+		}
+		name += suffix
 	}
 	return name + ".md"
+}
+
+// csvCell prevents spreadsheet formula/DDE execution from untrusted finding text.
+func csvCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '\v' || s[i] == '\f') {
+		i++
+	}
+	if i > 0 && i < len(s) {
+		switch s[i] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
 }
 
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
@@ -168,25 +214,26 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "SRC严重等级", "CVSS 4.0分数", "CVSS 4.0向量", "CVSS 4.0命名组合", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
+	_ = w.Write([]string{"ID", "名称", "类别", "SRC严重等级", "CVSS 4.0分数", "CVSS 4.0向量", "CVSS 4.0命名组合", "状态", "所属任务", "发现时间", "概述", "备注", "流量证据数量", "流量证据ID"})
 	for _, f := range items {
 		id := fmt.Sprintf("%d", f.ID)
 		if f.ExportCaseID > 0 {
 			id = fmt.Sprintf("case:%d", f.ExportCaseID)
 		}
 		_ = w.Write([]string{
-			id,
-			findingTitle(f),
-			f.VulnClass,
-			nz(f.Severity, "info"),
-			cvss4ScoreText(f),
-			f.CVSS4Vector,
-			f.CVSS4Nomenclature,
-			nz(f.Status, "pending"),
-			f.TaskDescription,
-			f.CreatedAt.Format("2006-01-02 15:04:05"),
-			strings.TrimSpace(f.Summary),
-			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
+			csvCell(id),
+			csvCell(findingTitle(f)),
+			csvCell(f.VulnClass),
+			csvCell(nz(f.Severity, "info")),
+			csvCell(cvss4ScoreText(f)),
+			csvCell(f.CVSS4Vector),
+			csvCell(f.CVSS4Nomenclature),
+			csvCell(nz(f.Status, "pending")),
+			csvCell(f.TaskDescription),
+			csvCell(f.CreatedAt.Format("2006-01-02 15:04:05")),
+			csvCell(strings.TrimSpace(f.Summary)),
+			csvCell(strings.TrimSpace(f.Remark)),
+			csvCell(fmt.Sprint(len(f.TrafficBindings))), csvCell(findingTrafficIDs(f)),
 		})
 	}
 	w.Flush()

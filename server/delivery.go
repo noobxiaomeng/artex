@@ -199,6 +199,10 @@ func (s *Server) checkFindingsDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 // idList 兼容数字与数字字符串：前端的漏洞编号是字符串（避开 JS 的大数精度问题），接口两种都收。
+//
+// 契约：任何一个元素解析不出来就整份报错（不是跳过脏元素）。batch-status / batch-intake 靠它保证
+// 「整单 400」而不是只改一部分；delivery-check（:156）与 createReport 的 finding_ids（:311）也用这个
+// 类型，所以那两处对脏 id 同样是整单 400（改造前是静默丢弃），改这里要一起考虑这三个入口。
 type idList []int64
 
 func (l *idList) UnmarshalJSON(raw []byte) error {
@@ -208,16 +212,23 @@ func (l *idList) UnmarshalJSON(raw []byte) error {
 	}
 	out := idList{}
 	for _, item := range items {
-		var n int64
+		var n *int64
 		if json.Unmarshal(item, &n) == nil {
-			out = append(out, n)
+			// JSON null 解成指针是 nil 且不报错：不判掉会被当成 0 号混进整单。
+			if n == nil {
+				return fmt.Errorf("编号 %s 不是整数", item)
+			}
+			out = append(out, *n)
 			continue
 		}
 		var text string
 		if json.Unmarshal(item, &text) == nil {
-			if v, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64); err == nil {
-				out = append(out, v)
+			v, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+			if err != nil {
+				// 不能跳过：批量处置 / 收录裁决会只改一部分却回 200，用户以为整单生效。
+				return fmt.Errorf("编号 %q 不是整数", text)
 			}
+			out = append(out, v)
 			continue
 		}
 		return fmt.Errorf("编号 %s 不是整数", item)

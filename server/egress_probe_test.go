@@ -506,3 +506,49 @@ func TestMaskSecrets(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeOneUserAgent 出站探测请求不得携带产品标识，且要尊重配置的 UA。
+// 2026-12-04 修：probeOne 曾写死 User-Agent: artex-egress-probe/1.0，与项目「所有出站
+// 永不携带产品标识」的立场冲突（工具特征 UA 已被公开列为封禁指纹）。
+// 这里直接测 probeOne（不经过 probeEgress 的拨号拦截），因为探测对直连永远禁止访问本机地址，
+// 那是另一个安全特性，不该为了测 UA 去绕它。
+func TestProbeOneUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ip":"203.0.113.7"}`))
+	}))
+	defer srv.Close()
+
+	t.Run("未配置时不带产品标识", func(t *testing.T) {
+		gotUA = ""
+		probeUserAgent = nil
+		ip, err := probeOne(context.Background(), srv.Client(), srv.URL, currentProbeUserAgent())
+		if err != nil {
+			t.Fatalf("probeOne 应成功，实际 %v", err)
+		}
+		if ip != "203.0.113.7" {
+			t.Fatalf("IP 解析不对: %q", ip)
+		}
+		lower := strings.ToLower(gotUA)
+		for _, bad := range []string{"artex", "egress-probe"} {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("未配置时 UA 不得含 %q，实际 %q", bad, gotUA)
+			}
+		}
+	})
+
+	t.Run("配置了 outbound_user_agent 就用它", func(t *testing.T) {
+		const want = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+		gotUA = ""
+		probeUserAgent = func() string { return want }
+		t.Cleanup(func() { probeUserAgent = nil })
+		if _, err := probeOne(context.Background(), srv.Client(), srv.URL, currentProbeUserAgent()); err != nil {
+			t.Fatalf("probeOne 应成功，实际 %v", err)
+		}
+		if gotUA != want {
+			t.Fatalf("探测请求应用配置的 UA，got %q want %q", gotUA, want)
+		}
+	})
+}

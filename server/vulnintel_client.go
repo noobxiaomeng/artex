@@ -154,6 +154,10 @@ func feedParseProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// proxyMask 是回给界面的口令占位符：vulnintelMaskProxy 把口令换成它，vulnintelPutSettings 见到它
+// 就换回已保存的口令（见 vulnintelRestoreMaskedProxy）。
+const proxyMask = "***"
+
 // vulnintelMaskProxy 是回给界面的代理地址：口令打码。代理地址里可以带账号口令（http://user:pass@host），
 // 状态接口与设置接口的回包会显示在页面上、进截图与日志——口令不能跟着出去；取数用的是库里那一份原样。
 // 只有账号没有口令的、解析不出的，原样回。
@@ -168,7 +172,36 @@ func vulnintelMaskProxy(proxy string) string {
 	// 不用 url.UserPassword：它会把 *** 转义成 %2A%2A%2A，看着像乱码。账号照原样转义，口令换成三个星号。
 	user := url.User(u.User.Username()).String()
 	u.User = nil
-	return strings.Replace(u.String(), "://", "://"+user+":***@", 1)
+	return strings.Replace(u.String(), "://", "://"+user+":"+proxyMask+"@", 1)
+}
+
+// vulnintelMaskedProxy 报告一个代理地址里是不是带着打码的口令（vulnintelMaskProxy 的产物）。
+func vulnintelMaskedProxy(proxy string) bool {
+	return strings.Contains(proxy, ":"+proxyMask+"@")
+}
+
+// vulnintelRestoreMaskedProxy 把界面原样回填的打码代理地址换回已保存的口令：只换口令那一段，账号、
+// 主机、端口、路径保持界面上的写法（管理员可能刚改了主机）。saved 里没有口令时返回 false——没有可
+// 恢复的原值，只能让管理员重填完整地址，绝不能把字面量 *** 当口令存下去。
+func vulnintelRestoreMaskedProxy(incoming, saved string) (string, bool) {
+	if !vulnintelMaskedProxy(incoming) {
+		return "", false
+	}
+	s, err := url.Parse(saved)
+	if err != nil || s.User == nil {
+		return "", false
+	}
+	pw, set := s.User.Password()
+	if !set || pw == "" {
+		return "", false
+	}
+	// 口令按 URL 的写法转义（与 url.UserPassword 同一套），只替换那三个星号，其余保持原样。
+	escaped := strings.TrimPrefix(url.UserPassword("u", pw).String(), "u:")
+	idx := strings.Index(incoming, ":"+proxyMask+"@")
+	if idx < 0 {
+		return "", false
+	}
+	return incoming[:idx+1] + escaped + incoming[idx+1+len(proxyMask):], true
 }
 
 // checkRedirect 是 http.Client 的重定向校验：目标主机必须在白名单里、不带 userinfo、跳数有上限；

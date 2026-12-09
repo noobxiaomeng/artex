@@ -43,6 +43,8 @@ func stripHostPort(v string) string {
 }
 
 // ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// 用 p.String() 而不是原样输入：IPv4-mapped 写法（::ffff:10.0.0.1）拼上原串的 "/32" 会被
+// ParseCIDR 当成 128 位掩码的 ::/32，落库后一条主机都匹配不到（范围闸门静默失效）。
 func ipToHostCIDR(ip string) string {
 	ip = strings.TrimSpace(ip)
 	p := net.ParseIP(ip)
@@ -50,9 +52,60 @@ func ipToHostCIDR(ip string) string {
 		return ""
 	}
 	if p.To4() != nil {
-		return ip + "/32"
+		return p.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
+}
+
+// normalizeIPv4MappedCIDR 处理 IPv4-mapped 网段（::ffff:a.b.c.d/n）：
+//   - n≥96：归一成 IPv4 网段（::ffff:10.0.0.0/120 → 10.0.0.0/24）。这种写法在 128 位掩码里 ones 是
+//     96 而不是 0，会绕过 /0 守卫；而 ipnet.String() 又会把它归一成 0.0.0.0/0 落库，一次写入就把
+//     整个 IPv4 变成授权范围。
+//   - n<96：128 位掩码会把地址抹成 ::/n（ParseCIDR 返回的网段 IP 已是 ::），落库后一条 IPv4 主机都
+//     匹配不到——范围闸门静默失效。这种写法没有对应的 IPv4 网段，直接报错，不静默变形。
+//
+// addr 是 ParseCIDR 返回的**未抹码**地址（mapped 判据只能看它：n<96 时网段 IP 已经是 ::）。
+// 不是 mapped 写法（普通 IPv4 / IPv6 网段）原样返回。
+func normalizeIPv4MappedCIDR(addr net.IP, ipnet *net.IPNet) (*net.IPNet, error) {
+	if ipnet == nil || len(ipnet.Mask) != net.IPv6len || addr == nil {
+		return ipnet, nil
+	}
+	v4 := addr.To4()
+	if v4 == nil {
+		return ipnet, nil
+	}
+	ones, _ := ipnet.Mask.Size()
+	if ones < 96 {
+		return nil, fmt.Errorf("IPv4-mapped 网段的前缀必须 >= /96（%s）", ipnet)
+	}
+	return &net.IPNet{IP: v4.Mask(ipnet.Mask[12:]), Mask: ipnet.Mask[12:]}, nil
+}
+
+// guardTaskScopeNet 是所有写入路径（资产登记、agent 登记、人工审批）在落库前的最后一道闸：
+// 把 kind=ip/cidr 的 net 归一（IPv4-mapped → IPv4，非规范网段 → 网络地址）并拒掉 /0。
+//
+// 为什么放在这里而不是逐个入口：同一条审计发现有三条写入路径（ResolveScope、
+// RecordManualScope、RegisterTaskAssetScopes→upsertTaskScopeResult），逐个补总会漏一条——
+// 实测「新增测试资产」入口就把 ::ffff:0:0/96 原样落成 0.0.0.0/0。upsertTaskScopeResult 是
+// 所有路径的汇合点，在这里统一过一遍，新增入口自动被覆盖。
+func guardTaskScopeNet(ts TaskScope) (TaskScope, error) {
+	if (ts.Kind != "ip" && ts.Kind != "cidr") || ts.Net == "" {
+		return ts, nil
+	}
+	addr, ipnet, err := net.ParseCIDR(ts.Net)
+	if err != nil {
+		// 解析不了的原样交给数据库（与改前一致：cidr 列自己会拒掉真正的坏值）。
+		return ts, nil
+	}
+	if ipnet, err = normalizeIPv4MappedCIDR(addr, ipnet); err != nil {
+		return ts, fmt.Errorf("无效 ip/cidr: %s（%v）", ts.Net, err)
+	}
+	// /0（0.0.0.0/0、::/0）覆盖全部地址空间：匹配器对任何地址都判 In，等于一次写入解除范围边界。
+	if ones, _ := ipnet.Mask.Size(); ones == 0 {
+		return ts, fmt.Errorf("无效 ip/cidr: %s（/0 覆盖全部地址空间，不允许登记为范围）", ts.Net)
+	}
+	ts.Net = ipnet.String()
+	return ts, nil
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -60,6 +113,10 @@ func ipToHostCIDR(ip string) string {
 func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.TaskID <= 0 || ts.Kind == "" {
 		return false, nil
+	}
+	var err error
+	if ts, err = guardTaskScopeNet(ts); err != nil {
+		return false, err
 	}
 	var domainVal, netVal, companyVal, valueVal any
 	if ts.Domain != "" {
@@ -84,7 +141,6 @@ VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
 ON CONFLICT DO NOTHING`
 	var (
 		result sql.Result
-		err    error
 	)
 	if s.tx != nil {
 		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
@@ -177,9 +233,15 @@ func (s *AssetStore) ResolveScope(ts TaskScope, kind, value, reason, source stri
 		if v == "" {
 			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
 		}
-		_, ipnet, err := net.ParseCIDR(v)
+		addr, ipnet, err := net.ParseCIDR(v)
 		if err != nil {
 			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
+		}
+		// IPv4-mapped 网段（::ffff:10.0.0.0/120）先按 IPv4 归一：128 位掩码里 ones=120≠0 会绕过下面的
+		// /0 守卫，而 String() 又会把它归一成 0.0.0.0/0 落库（整个 IPv4 变成授权范围）；前缀 <96 的
+		// 写法没有对应的 IPv4 网段，直接报错（否则会静默落成匹配不到任何主机的 ::/n）。
+		if ipnet, err = normalizeIPv4MappedCIDR(addr, ipnet); err != nil {
+			return ts, fmt.Errorf("无效 ip/cidr: %s（%v）", value, err)
 		}
 		// /0（0.0.0.0/0、::/0）覆盖全部地址空间，任何主机/网段都会被判为「范围内」。
 		// 让它在写入侧就进不来（安全复核问题 2）：一次以单个主机为由的审批，或一条
@@ -250,13 +312,12 @@ func (s *AssetStore) RecordManualScope(taskID int64, ts TaskScope) (bool, error)
 	}
 	// 纵深防御：即使调用方绕开 ResolveScope 直接构造 ts（Kind/Net 手填），也不许把 /0
 	// 落成 manual 行——它会让匹配器对任何地址都判 In，一次点击永久解除范围边界
-	// （安全复核问题 2）。
-	if (ts.Kind == "cidr" || ts.Kind == "ip") && ts.Net != "" {
-		if _, ipnet, err := net.ParseCIDR(ts.Net); err == nil {
-			if ones, _ := ipnet.Mask.Size(); ones == 0 {
-				return false, fmt.Errorf("无效 ip/cidr: %s（/0 覆盖全部地址空间，不允许登记为范围）", ts.Net)
-			}
-		}
+	// （安全复核问题 2）。IPv4-mapped 写法（::ffff:0:0/96）的 128 位掩码 ones=96 会绕过
+	// 朴素的 /0 判法，guardTaskScopeNet 先归一（顺带把非规范网段写成网络地址，与
+	// upsertTaskScopeResult 的口径一致）。
+	var err error
+	if ts, err = guardTaskScopeNet(ts); err != nil {
+		return false, err
 	}
 	// 绑定口径照 upsertTaskScopeResult：空值传 nil；唯一例外是转正语句的 $5（company）
 	// ——那里显式 $5::bigint，无企业时传 int64(0) 才能与 NULL 列 COALESCE 后对上。
@@ -487,11 +548,26 @@ type CoverageGraphEdge struct {
 	Dst string `json:"dst"`
 }
 
-// CoverageGraphData is the whole graph for one task.
+// CoverageGraphData is the whole graph for one task. Truncated reports that the
+// in-scope asset rows were cut at coverageGraphNodeLimit (ordered by asset id),
+// so the caller must tell the user the graph is a prefix rather than the whole
+// scope; connector root-domain / company nodes are still appended for whatever
+// was read.
 type CoverageGraphData struct {
-	Nodes []CoverageGraphNode `json:"nodes"`
-	Edges []CoverageGraphEdge `json:"edges"`
+	Nodes     []CoverageGraphNode `json:"nodes"`
+	Edges     []CoverageGraphEdge `json:"edges"`
+	Truncated bool                `json:"truncated,omitempty"`
 }
+
+// coverageGraphNodeLimit caps how many in-scope asset rows BuildCoverageGraph
+// pulls and serializes. The graph is a whole-scope snapshot with no paging, so
+// an unbounded read makes the response body and the client-side walk grow
+// linearly with the asset count; 4000 keeps a large task's graph under a few
+// hundred KiB gzipped while still showing every realistic scope. A variable so
+// tests can lower it instead of inserting thousands of rows; it is only ever
+// rewritten by serial tests (db/coverage_graph_limit_test.go restores it in
+// Cleanup), so do not add t.Parallel to a test that reads or writes it.
+var coverageGraphNodeLimit = 4000
 
 func assetKey(id int64) string   { return "a:" + strconv.FormatInt(id, 10) }
 func companyKey(id int64) string { return "c:" + strconv.FormatInt(id, 10) }
@@ -556,6 +632,8 @@ func coverageZone(n *CoverageGraphNode) {
 // read-only sources: every in-scope asset plus connector root domains/companies,
 // with current-or-source fact anchors reflected in Tested. The legacy expID
 // argument is retained for API compatibility; the task registry is authoritative.
+// In-scope asset rows are capped at coverageGraphNodeLimit (ordered by asset id);
+// when the cap is hit, CoverageGraphData.Truncated is set so callers can say so.
 func (s *AssetStore) BuildCoverageGraph(taskID, _ int64) (*CoverageGraphData, error) {
 	g := &CoverageGraphData{Nodes: []CoverageGraphNode{}, Edges: []CoverageGraphEdge{}}
 	if taskID <= 0 {
@@ -568,7 +646,8 @@ SELECT a.id, a.type, COALESCE(a.company_id,0),
        COALESCE(a.app_name,''), COALESCE(a.page_title,''), COALESCE(a.status_code,0),
        (a.id IN (SELECT asset_id FROM tested)) AS tested
 FROM assets a JOIN target t ON t.id = a.id
-ORDER BY a.id`, taskID)
+ORDER BY a.id
+LIMIT $2`, taskID, coverageGraphNodeLimit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +674,14 @@ ORDER BY a.id`, taskID)
 		return p
 	}
 
+	read := 0
 	for rows.Next() {
+		if read >= coverageGraphNodeLimit {
+			// 多读的一行（LIMIT N+1）只用来判定「还有更多」，不进图。
+			g.Truncated = true
+			break
+		}
+		read++
 		var n CoverageGraphNode
 		var companyID int64
 		if err := rows.Scan(&n.AssetID, &n.Kind, &companyID,

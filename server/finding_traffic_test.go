@@ -248,7 +248,10 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
 	ctx := context.Background()
-	s.ctx = ctx
+	// Keep the service's own context unchanged: background loops read it. The
+	// archive loop has its own cancellation scope and is restarted explicitly.
+	s.stopTaskArchiveWorker()
+	s.startTaskArchiveWorkerContext(ctx)
 	body := []byte("evidence without original traffic\x00\xff")
 	seedServerEvidenceFlow(t, s, "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})

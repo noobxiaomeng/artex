@@ -330,6 +330,11 @@ func TestArtexSelfRuleOnlyWhenLocal(t *testing.T) {
 		`psql -h 127.0.0.1 -p 15432 -c 'drop table tasks'`,
 		`mysql -h 127.0.0.1 -e 'DROP TABLE tasks'`,
 		`bash -c "psql -h 10.0.0.5 -c 'drop table tasks'"`,
+		// PuTTY 家族（plink / pscp / psftp）与 ssh / scp / sftp 一样打远端主机：段首动词不在
+		// remoteExecVerbs 里时，命令里的 ARTEX 字样会被当成本机、被 host_self 硬拒。
+		`plink -batch root@10.0.0.9 "dropdb artex"`,
+		`pscp -batch u@10.0.0.9:/var/log/dropdb-artex.log ./loot/`,
+		`psftp -b dropdb-artex.bat u@10.0.0.9`,
 	}
 	for _, cmd := range remote {
 		in := toolInput(t, map[string]string{"command": cmd})

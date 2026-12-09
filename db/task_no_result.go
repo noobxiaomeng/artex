@@ -10,8 +10,6 @@ import (
 
 const StopReasonNoResult = "no_result"
 
-// maxNoResultSeconds 是无成果止损时长的上限（10 年）。再大的值换算成 time.Duration（纳秒）
-// 会溢出成负数，检查点反而立刻到期。
 const maxNoResultSeconds = 10 * 365 * 24 * 3600
 
 // NormalizeNoResultOptions is shared by task creation and API validation.
@@ -60,10 +58,10 @@ func (d *DB) CountQualifyingFindings(taskID int64, minSeverity string) (int, err
 
 // NoResultCheck 是一次无成果检查点调用的结果。
 type NoResultCheck struct {
-	At      time.Time // 库里的检查点；零值表示没有（没轮到这次调用判：任务不在、已终态、已有别的停止原因）
-	Decided bool      // 判定是这次调用做的；false 表示检查点之前就盖过，Count 不计、Stop 按库里记的 stop_reason 给
-	Count   int       // 达标漏洞数（Decided 为 true 时有意义）
-	Stop    bool      // 该停
+	At      time.Time
+	Decided bool
+	Count   int
+	Stop    bool
 }
 
 // CheckNoResultCheckpoint serializes the count and decision with finding writes
@@ -72,8 +70,6 @@ type NoResultCheck struct {
 // writes cannot reverse a persisted stop, even during restart/settling.
 //
 // 已有别的停止原因（空转、预算先判了该停）时不判、不覆盖：收尾归那一条路。
-// 检查点之前就盖过时照样带回来（Decided=false）：调用方拿着它对齐内存里的状态——上一次调用可能
-// 提交之后、结果还没回来就超时了，库里盖了戳而调用方不知道。
 func (d *DB) CheckNoResultCheckpoint(ctx context.Context, taskID int64, minFindings int, minSeverity string) (NoResultCheck, error) {
 	var out NoResultCheck
 	if err := NormalizeNoResultOptions(&TaskCreateOptions{NoResultMinSeverity: minSeverity}); err != nil {
@@ -105,8 +101,7 @@ func (d *DB) CheckNoResultCheckpoint(ctx context.Context, taskID int64, minFindi
 		return out, nil
 	}
 	// READ COMMITTED takes a fresh snapshot for this separate statement, after
-	// any finding transaction that held the task lock has committed. Combining
-	// this with the locking SELECT would retain the snapshot from before waiting.
+	// any finding transaction that held the task lock has committed.
 	if err = tx.QueryRowContext(ctx, countQualifyingFindingsSQL, taskID, minSeverity).Scan(&out.Count); err != nil {
 		return NoResultCheck{}, err
 	}

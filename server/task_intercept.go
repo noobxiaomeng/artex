@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -101,6 +103,7 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	taskEgressRulesCache.Delete(taskID)
 	writeJSON(w, 200, rule)
 }
 
@@ -129,10 +132,15 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	rule, err := pg.Assets().UpdateTaskInterceptRule(taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "task intercept rule not found")
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	taskEgressRulesCache.Delete(taskID)
 	writeJSON(w, 200, rule)
 }
 
@@ -156,6 +164,7 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	taskEgressRulesCache.Delete(taskID)
 	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
@@ -181,9 +190,15 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
+	toggled, err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled)
+	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if !toggled {
+		writeErr(w, 404, "task intercept rule not found")
+		return
+	}
+	taskEgressRulesCache.Delete(taskID)
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

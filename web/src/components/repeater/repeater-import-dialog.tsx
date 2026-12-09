@@ -22,6 +22,7 @@ import type { ReplayParsed } from "@/lib/types";
 import { formatBytes, tabSeedFromParsed } from "./repeater-replay";
 import { useRepeaterStore } from "./repeater-store";
 import { RepeaterTextPane } from "./repeater-text-pane";
+import { UIText } from "@/i18n/ui-text";
 
 const FORMAT_OPTIONS = [
   { value: "", label: "自动识别" },
@@ -68,13 +69,17 @@ export function RepeaterImportDialog({
   const [parsed, setParsed] = React.useState<ReplayParsed | null>(null);
   const [parsing, setParsing] = React.useState(false);
   const [error, setError] = React.useState("");
+  // 解析请求的序号：在途时用户还能改输入，旧解析返回后不能覆盖当前输入的结果。
+  const parseSeq = React.useRef(0);
 
-  // 每次打开都从空开始，上一次的报文与解析结果不带进来。
+  // 每次打开都从空开始，上一次的报文与解析结果不带进来；在途的那一轮一并作废。
   React.useEffect(() => {
     if (open) {
+      parseSeq.current += 1;
       setInput("");
       setParsed(null);
       setError("");
+      setParsing(false);
     }
   }, [open]);
 
@@ -85,16 +90,19 @@ export function RepeaterImportDialog({
       setError("先粘贴 Burp 原始报文或 curl 命令");
       return;
     }
+    const seq = ++parseSeq.current;
     setParsing(true);
     try {
       const result = await api.replayParse(input, { format, scheme });
+      if (seq !== parseSeq.current) return;
       setParsed(result);
       setError("");
     } catch (parseError) {
+      if (seq !== parseSeq.current) return;
       setParsed(null);
       setError((parseError as Error).message);
     } finally {
-      setParsing(false);
+      if (seq === parseSeq.current) setParsing(false);
     }
   }
 
@@ -110,20 +118,22 @@ export function RepeaterImportDialog({
     <Dialog open={open} onOpenChange={(next) => !parsing && onOpenChange(next)}>
       <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>粘贴导入</DialogTitle>
+          <DialogTitle><UIText message="supplement.pasteImport" /></DialogTitle>
           <DialogDescription>
-            粘贴 Burp「Copy as raw」原始报文或 curl 命令，解析后写进一个新标签页；发送前可以再改。
-            解析失败时检查请求行或 Host 头。
+
+            <UIText message="supplement.pasteImportDescription" />
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2 text-xs">
-            <label htmlFor="repeater-import-format">格式</label>
+            <label htmlFor="repeater-import-format"><UIText message="screen.0e8b1c78c5f335" /></label>
             <NativeSelect
               id="repeater-import-format"
               className="h-7 w-36 text-xs"
               value={format}
+              disabled={parsing}
               onChange={(event) => {
+                parseSeq.current += 1;
                 setFormat(event.target.value);
                 setParsed(null);
               }}
@@ -136,12 +146,14 @@ export function RepeaterImportDialog({
             </NativeSelect>
           </div>
           <div className="flex items-center gap-2 text-xs">
-            <label htmlFor="repeater-import-scheme">协议</label>
+            <label htmlFor="repeater-import-scheme"><UIText message="supplement.protocol" /></label>
             <NativeSelect
               id="repeater-import-scheme"
               className="h-7 w-64 text-xs"
               value={scheme}
+              disabled={parsing}
               onChange={(event) => {
+                parseSeq.current += 1;
                 setScheme(event.target.value);
                 setParsed(null);
               }}
@@ -157,7 +169,9 @@ export function RepeaterImportDialog({
         <Textarea
           aria-label="粘贴的报文"
           value={input}
+          disabled={parsing}
           onChange={(event) => {
+            parseSeq.current += 1;
             setInput(event.target.value);
             setParsed(null);
             setError("");
@@ -182,7 +196,7 @@ export function RepeaterImportDialog({
                 {parsed.format === "curl" ? "curl 命令" : "Burp 原始报文"} · {parsed.scheme.toUpperCase()}
               </Badge>
               <span className="text-muted-foreground">
-                {Object.keys(parsed.headers).length} 个头 · 正文{" "}
+                {Object.keys(parsed.headers).length}  <UIText message="supplement.headersBodySuffix" />{" "}
                 {parsed.body ? formatBytes(new TextEncoder().encode(parsed.body).length) : "空"}
               </span>
             </div>
@@ -201,7 +215,8 @@ export function RepeaterImportDialog({
             {parsing ? "解析中…" : "解析预览"}
           </Button>
           <Button type="button" disabled={!parsed} onClick={importTab}>
-            导入到新标签页
+
+            <UIText message="supplement.importToNewTab" />
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/norma/llm"
 )
 
 // 阶段 4.1：证据逐字回验。引文 = evidence 里的锚点（路径 / 域名 / 哈希 / 编号这类
@@ -147,5 +150,38 @@ func TestEvidenceVerifyNoteListsAtMostFiveClipped(t *testing.T) {
 	}
 	if got := outcome.shownMissing(); len(got) != 5 {
 		t.Fatalf("遥测里的 missing 应与附注一致，实际 %d 个", len(got))
+	}
+}
+
+// TestToolOutputLedgerAddMessagesSkipsSelfProof 钉住续跑会话的回填：addMessages 把上一段对话里
+// 的工具 I/O 补进台账，但上报工具自己（report_finding）的入参与回显不算出处——入参里就是 evidence
+// 原文，记进去等于自证（verdict 恒为 all，block 档永远打不回）。回显按 tool_use id → name 认出。
+func TestToolOutputLedgerAddMessagesSkipsSelfProof(t *testing.T) {
+	const (
+		fabricated = "GET https://invent.example.test/api/v2/users 返回 200，匿名可读全部用户"
+		realIO     = "GET https://shop.example.test/api/orders 返回 200"
+	)
+	l := &toolOutputLedger{maxEntries: 100, maxBytes: 1 << 20, entryCap: 1 << 20}
+	l.addMessages([]llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockToolUse, ID: "call-1", Name: "http_request", Input: json.RawMessage(`{"url":"https://shop.example.test/api/orders"}`)},
+			{Type: llm.BlockToolUse, ID: "call-2", Name: evidenceSelfTool, Input: json.RawMessage(`{"evidence":"` + fabricated + `"}`)},
+		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			{Type: llm.BlockToolResult, ToolUseID: "call-1", Content: []llm.ContentBlock{{Type: llm.BlockText, Text: realIO}}},
+			{Type: llm.BlockToolResult, ToolUseID: "call-2", Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "finding recorded: 1"}}},
+		}},
+	})
+	if !l.has("shop.example.test/api/orders") {
+		t.Fatal("别的工具的入参应当进台账")
+	}
+	if !l.has(realIO) {
+		t.Fatal("别的工具的回显应当进台账")
+	}
+	if l.has(fabricated) {
+		t.Fatal("report_finding 自己的入参（evidence 原文）不该进台账——那是自证")
+	}
+	if l.has("finding recorded: 1") {
+		t.Fatal("report_finding 自己的回显不该进台账")
 	}
 }

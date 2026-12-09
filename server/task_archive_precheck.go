@@ -2,8 +2,10 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -16,8 +18,9 @@ import (
 //   - 后台 http.server 把日志重定向到任务目录里的文件，进程不退出就一直持有句柄。
 //
 // 这里做四件事：
-//  1. 扫描 Windows 保留设备名（nul/con/aux/prn/com1-9/lpt1-9，含带扩展名的变体）
-//  2. 试开每个文件，判断是否仍被其它进程独占
+//  1. 扫描 Windows 保留设备名（nul/con/aux/prn/com1-9/lpt1-9，含带扩展名的变体）——仅 Windows
+//  2. 试开每个普通文件，判断是否仍被其它进程独占（非普通文件——FIFO / socket / 设备——跳过，
+//     打包那一步本来就不收它们，且 POSIX 上打开无写端的 FIFO 会永久阻塞）
 //  3. 检查符号链接/联接点（rename 会连带搬走，但打包时会读到目标内容，语义混乱）
 //  4. 估归档盘的剩余空间够不够放下压缩包（precheckArchiveSpace，在文件清单定下来之后调）
 //
@@ -58,6 +61,13 @@ func (i archivePrecheckIssue) String() string {
 // precheckArchiveTree 扫描一个目录树，返回所有阻塞归档的问题。
 // 返回空切片表示可以做 rename。
 func precheckArchiveTree(root string) []archivePrecheckIssue {
+	return precheckArchiveTreeFor(root, runtime.GOOS)
+}
+
+// precheckArchiveTreeFor 是 precheckArchiveTree 的平台显式版本：Windows 专有的判据
+// （保留设备名）只在 goos == "windows" 时生效。Linux 上 con / nul 之类就是普通文件，
+// rename 完全没问题，套 Windows 语义会把归档误判成阻塞（VPS 部署就是 Linux）。
+func precheckArchiveTreeFor(root, goos string) []archivePrecheckIssue {
 	var issues []archivePrecheckIssue
 	if _, err := os.Lstat(root); err != nil {
 		return issues // 目录不存在，交给上层按"无需归档"处理
@@ -76,8 +86,8 @@ func precheckArchiveTree(root string) []archivePrecheckIssue {
 			rel = r
 		}
 
-		// 1) 保留设备名
-		if isWindowsReservedName(d.Name()) {
+		// 1) 保留设备名（仅 Windows：Win32 层无法访问这些名字，目录整个 rename 不了）
+		if goos == "windows" && isWindowsReservedName(d.Name()) {
 			issues = append(issues, archivePrecheckIssue{
 				Path: rel, Kind: "reserved-name",
 				Detail: "Windows 保留设备名，Win32 无法访问，会导致整个目录无法 rename；" +
@@ -90,12 +100,18 @@ func precheckArchiveTree(root string) []archivePrecheckIssue {
 			return nil
 		}
 
-		// 2) 符号链接 / 联接点
+		// 2) 符号链接 / 联接点：不阻塞归档。打包那一步（writeTaskArchivePackage）本来
+		// 就跳过非普通文件，rename 也能连带搬走，预检整包拒绝只是让归档白白失败。
+		// 只留一条日志提醒。
 		if d.Type()&os.ModeSymlink != 0 {
-			issues = append(issues, archivePrecheckIssue{
-				Path: rel, Kind: "symlink",
-				Detail: "符号链接，归档打包会读到目标内容而非链接本身，建议先移出任务目录",
-			})
+			log.Printf("[task-archive] 预检提示：任务目录里有符号链接 %s（打包时跳过，不影响其它文件）", rel)
+			return nil
+		}
+
+		// FIFO / socket / 设备等非普通文件不进入归档：Linux 上打开无写端的 FIFO
+		// 会永久阻塞，必须在 fileIsExclusivelyHeld 的 os.Open 之前跳过。
+		if !d.IsDir() && !d.Type().IsRegular() {
+			log.Printf("[task-archive] 预检跳过非普通文件（打包时跳过）：%s", rel)
 			return nil
 		}
 

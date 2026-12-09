@@ -6,6 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# shellcheck source=scripts/deploy-lib.sh
+. ./scripts/deploy-lib.sh
+
 # 退出时结束本进程组内的所有子进程（后端 + 前端）。
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
@@ -13,8 +16,8 @@ trap cleanup EXIT INT TERM
 # 后端（普通 go run，不内嵌前端）；并发 work agent 数在「系统设置」里配置。
 go run ./cmd/artex -addr :8787 -proxy 127.0.0.1:8788 &
 
-# 前端热更新（Vite/Next dev server，/api 反代到 :8787）。
+# 前端热更新（Next dev server，端口由 web/package.json 的 dev 脚本钉在 :5173；/api 反代到 :8787）。
 ( cd web && npm run dev ) &
 
-echo "[dev] 后端 :8787 / 代理 :8788 / 前端 http://localhost:5173  (Ctrl-C 退出)"
+echo "$(msg '[dev] 后端 :8787 / 代理 :8788 / 前端 http://localhost:5173  (Ctrl-C 退出)' '[dev] Backend :8787 / Proxy :8788 / Frontend http://localhost:5173  (Ctrl-C to exit)')"
 wait

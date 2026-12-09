@@ -26,6 +26,7 @@ import { VulnIntelKEVBadge } from "@/components/vulnintel/vulnintel-badges";
 import { api } from "@/lib/api";
 import { isPocCategory, POC_CATEGORIES, POC_CATEGORY_LABEL, pocCategoryLabel, pocRefHref } from "@/lib/poc-meta";
 import type { Poc, PocFlags } from "@/lib/types";
+import { UIText } from "@/i18n/ui-text";
 
 const NONE = "none";
 
@@ -141,12 +142,13 @@ export function PocDetailSheet({
 
         {loading ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground text-sm">
-            <Loader2Icon className="size-4 animate-spin" /> 读取正文…
+            <Loader2Icon className="size-4 animate-spin" />  <UIText message="supplement.loadingBody" />
           </div>
         ) : null}
         {!loading && error ? (
           <div className="m-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-destructive text-sm">
-            读取条目失败：{error}
+
+            <UIText message="supplement.loadEntryFailed" />{error}
           </div>
         ) : null}
         {!loading && !error ? (
@@ -154,12 +156,12 @@ export function PocDetailSheet({
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
               <dt className="text-muted-foreground">CVE</dt>
               <dd className="break-all font-mono text-xs">{cve.length ? cve.join("，") : "—"}</dd>
-              <dt className="text-muted-foreground">产品 / 类型</dt>
+              <dt className="text-muted-foreground"><UIText message="supplement.productType" /></dt>
               <dd>
                 {shown.product || "—"}
                 {shown.vuln_type ? <span className="ml-2 font-mono text-xs">{shown.vuln_type}</span> : null}
               </dd>
-              <dt className="text-muted-foreground">标签</dt>
+              <dt className="text-muted-foreground"><UIText message="screen.1d0fd5f9336d91" /></dt>
               <dd className="flex flex-wrap gap-1">
                 {tags.length
                   ? tags.map((tag) => (
@@ -169,26 +171,27 @@ export function PocDetailSheet({
                     ))
                   : "—"}
               </dd>
-              <dt className="text-muted-foreground">身份</dt>
+              <dt className="text-muted-foreground"><UIText message="supplement.identity" /></dt>
               <dd className="truncate font-mono text-muted-foreground text-xs" title={shown.key}>
                 {shown.key}
               </dd>
-              <dt className="text-muted-foreground">时间</dt>
+              <dt className="text-muted-foreground"><UIText message="screen.8b6ff498515bcc" /></dt>
               <dd className="text-muted-foreground text-xs tabular-nums">
-                创建 {fmtTime(shown.created_at)} · 更新 {fmtTime(shown.updated_at)}
+
+                <UIText message="screen.cde2cd071d25bb" /> {fmtTime(shown.created_at)}  <UIText message="supplement.updatedSuffix" /> {fmtTime(shown.updated_at)}
               </dd>
             </dl>
 
             {shown.description ? (
               <section>
-                <h3 className="mb-1 text-muted-foreground text-xs">描述 / 适用条件</h3>
+                <h3 className="mb-1 text-muted-foreground text-xs"><UIText message="supplement.descriptionApplicability" /></h3>
                 <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{shown.description}</p>
               </section>
             ) : null}
 
             {refs.length ? (
               <section>
-                <h3 className="mb-1 text-muted-foreground text-xs">参考链接</h3>
+                <h3 className="mb-1 text-muted-foreground text-xs"><UIText message="supplement.references" /></h3>
                 <ul className="space-y-1">
                   {refs.map((ref) => {
                     const href = pocRefHref(ref);
@@ -216,7 +219,7 @@ export function PocDetailSheet({
 
             <section>
               <div className="mb-1 flex items-center justify-between gap-2">
-                <h3 className="text-muted-foreground text-xs">正文（Agent 拿到的原文）</h3>
+                <h3 className="text-muted-foreground text-xs"><UIText message="supplement.bodyRawTextNote" /></h3>
                 <CopyButton text={shown.content} successMessage="已复制正文" size="xs" />
               </div>
               <pre className="max-h-[42vh] overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
@@ -225,7 +228,7 @@ export function PocDetailSheet({
             </section>
 
             <section className="space-y-3 rounded-lg border p-3">
-              <h3 className="text-muted-foreground text-xs">快捷开关（只改这一项，不用进编辑）</h3>
+              <h3 className="text-muted-foreground text-xs"><UIText message="supplement.quickTogglesHint" /></h3>
               <div className="flex flex-wrap items-center gap-6">
                 <div className="flex items-center gap-2 text-sm">
                   <Switch
@@ -234,7 +237,7 @@ export function PocDetailSheet({
                     disabled={busy !== null}
                     onCheckedChange={(value) => void patch("enabled", { enabled: value }, value ? "已启用" : "已停用")}
                   />
-                  <Label htmlFor="poc-detail-enabled">启用</Label>
+                  <Label htmlFor="poc-detail-enabled"><UIText message="screen.f4f0ead1116b5b" /></Label>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
                   <Switch
@@ -245,12 +248,13 @@ export function PocDetailSheet({
                       void patch("verified", { verified: value }, value ? "已标为已验证" : "已取消已验证")
                     }
                   />
-                  <Label htmlFor="poc-detail-verified">已验证</Label>
+                  <Label htmlFor="poc-detail-verified"><UIText message="screen.0a1b6f1b57f519" /></Label>
                 </div>
               </div>
               <div className="flex items-center gap-2">
                 <Label htmlFor="poc-detail-category" className="text-sm">
-                  类别
+
+                  <UIText message="screen.0d12cbd6562bfb" />
                 </Label>
                 <Select
                   value={isPocCategory(shown.category) && shown.category ? shown.category : NONE}
@@ -277,8 +281,8 @@ export function PocDetailSheet({
                 </Select>
               </div>
               <p className="text-muted-foreground text-xs">
-                停用与已验证是人做的决定：重复导入不会把它们改回去。「利用」只有红队档的 Agent
-                能检索到（信息收集、验证、未分类各档都能）；导入按严重度自动归类，一份实际会写文件的模板也会标成「验证」——要限制它，手动改成「利用」。
+
+                <UIText message="supplement.pocFlagsHint" />
               </p>
             </section>
           </div>
@@ -287,25 +291,27 @@ export function PocDetailSheet({
         <SheetFooter className="flex-row flex-wrap items-center justify-end gap-2 border-t">
           <Button variant="outline" size="sm" disabled={!detail} onClick={() => detail && onEdit(detail)}>
             <PencilIcon data-icon="inline-start" />
-            编辑
+
+            <UIText message="screen.051836569928a9" />
           </Button>
           <Button variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}>
             <Trash2Icon data-icon="inline-start" />
-            删除
+
+            <UIText message="screen.2f9daa828907b9" />
           </Button>
         </SheetFooter>
 
         <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>删除 PoC「{shown.name}」？</AlertDialogTitle>
+              <AlertDialogTitle><UIText message="supplement.deletePocPrefix" />{shown.name}」？</AlertDialogTitle>
               <AlertDialogDescription>
-                条目会从库里移除，Agent
-                之后检索不到。之后重新导入同一份素材会按新插入处理，原来的停用与已验证标记不会回来。
+
+                <UIText message="supplement.deletePocDescription" />
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+              <AlertDialogCancel disabled={deleting}><UIText message="screen.2cd0f3be8738a8" /></AlertDialogCancel>
               <AlertDialogAction
                 disabled={deleting}
                 onClick={(event) => {

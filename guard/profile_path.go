@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"path"
 	"strconv"
 	"strings"
 
@@ -251,20 +252,28 @@ func (g *Guard) denyDisabledPath(ctx context.Context, ev hook.Event, reason, hit
 //
 // shell_send 的载荷不止 text：SDK 按 text → submit → keys → hex → paste 的顺序拼成一段
 // 写入 ptmx 的字节流（.custom/norma/tool/shell_tools.go:206-229），paste 原样写进去、
-// hex 逐字节解码。只判 text 等于给同一个工具留两路等价写法，所以这里把能携带命令文本
-// 的三路（text、hex、paste）拼起来一起抽。keys 只能产生具名控制键（namedKeys，见
-// shell_session.go:418-442），拼不出路径，跳过。
+// hex 逐字节解码、keys 解成具名控制键的字节（namedKeys，见 shell_session.go:418-442；
+// space / tab / enter 是真实分隔符）。只判 text 等于给同一个工具留几路等价写法，所以这里
+// 把能携带命令文本的四路（text、keys、hex、paste）拼起来一起抽。
 func commandText(toolName string, input []byte) string {
 	switch toolName {
 	case "shell_send":
 		var in struct {
 			Text  string   `json:"text"`
+			Keys  []string `json:"keys"`
 			Hex   []string `json:"hex"`
 			Paste string   `json:"paste"`
 		}
 		_ = json.Unmarshal(input, &in)
 		var b strings.Builder
 		b.WriteString(in.Text)
+		// keys 紧接在 text 之后（SDK 的 text → submit → keys 顺序）：space / tab 是真实
+		// 分隔符，插分隔符会把 `cd` + space + 目录这种写法拆开，cd 目标就抽不出来了。
+		for _, k := range in.Keys {
+			if v, ok := keyBytes(k); ok {
+				b.WriteString(v)
+			}
+		}
 		if len(in.Hex) > 0 {
 			b.WriteString("\n")
 			b.Write(hexBytes(in.Hex))
@@ -281,6 +290,34 @@ func commandText(toolName string, input []byte) string {
 		_ = json.Unmarshal(input, &in)
 		return in.Command
 	}
+}
+
+// shellSendKeys 是 shell_send 的 keys 能产生的字节（与 SDK 的 keyToBytes 同口径：
+// 具名键、ctrl+字母；未知按键 SDK 直接报错不发，这里也跳过）。
+var shellSendKeys = map[string]string{
+	"enter": "\r", "return": "\r", "tab": "\t", "esc": "\x1b", "escape": "\x1b",
+	"backspace": "\x7f", "space": " ", "up": "\x1b[A", "down": "\x1b[B",
+	"right": "\x1b[C", "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F",
+	"pageup": "\x1b[5~", "pagedown": "\x1b[6~", "delete": "\x1b[3~", "insert": "\x1b[2~",
+}
+
+func keyBytes(k string) (string, bool) {
+	k = strings.ToLower(strings.TrimSpace(k))
+	if v, ok := shellSendKeys[k]; ok {
+		return v, true
+	}
+	if strings.HasPrefix(k, "ctrl+") && len(k) == 6 {
+		c := k[5]
+		switch {
+		case c >= 'a' && c <= 'z':
+			return string([]byte{c & 0x1f}), true
+		case c == '[':
+			return "\x1b", true
+		case c == '\\':
+			return "\x1c", true
+		}
+	}
+	return "", false
 }
 
 // hexBytes 把 shell_send 的 hex 数组解码成字节（与 SDK 的 hexToBytes 同口径：
@@ -798,6 +835,15 @@ func NormalizePath(p string) string {
 	}
 	if strings.HasPrefix(s, "//") {
 		return ""
+	}
+	// POSIX 绝对路径在 Linux 部署上就是真实落点，不能因为不是盘符就丢掉。
+	// pathSegments 会把开头的空段当根；Windows 的分支仍保留下面的词法语义。
+	if strings.HasPrefix(s, "/") {
+		clean := path.Clean(s)
+		if clean == "." || strings.HasPrefix(clean, "../") || clean == ".." {
+			return ""
+		}
+		return clean
 	}
 	// Windows 的「无根盘符」写法 `E:ARTEX/skills` 是 E 盘当前目录下的相对路径。Git Bash 的
 	// cd 把它落在 /e/ARTEX/skills（本轮实测 `bash -c 'cd E:ARTEX/skills; pwd'` → /e/ARTEX/skills），

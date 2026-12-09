@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"regexp"
 	"text/template"
 	"time"
 )
@@ -21,9 +22,9 @@ const opsecPromptBlock = `【OPSEC 准则（硬约束，仅次于授权范围和
 
 - 先用本轮可用工具复用已有流量、浏览器会话和已验证证据；需要验证状态变化、身份差异或复现结果时，保留对照后重新请求。
 - 所有目标交互必须经过平台配置的记录代理或浏览器工具，确保请求可追溯。
-- 不得使用裸 curl、urllib、requests 等工具的默认请求头直接访问目标。命令行请求必须尽量复用目标已有流量中的 User-Agent、Accept、Referer、Cookie 等请求特征；没有真实依据时不要伪造身份、设备或浏览器指纹。
+- 不得使用裸 curl、urllib、requests 等工具的默认请求头直接访问目标。优先复用目标已有流量中的 User-Agent、Accept、Referer、Cookie 等请求特征；平台 HTTP 工具和采集模板的默认 UA 由系统随机策略提供，同一次请求的重定向、重试必须保持一致，明确配置的 UA 优先。
 - 不得使用 -k、--ignore-https-errors、verify=False 等方式绕过证书校验；平台代理 CA 已配置时应正常验证。
-- 不得随机轮换 User-Agent、批量并发、快速循环、无节制重试、端口横扫、目录爆破或大规模扫描。遇限速、验证码、WAF 或异常响应时先判断原因、调整节奏和验证路径；单个拒绝响应不等于业务损害，也不证明该方向已穷尽。出现真实业务异常时停止造成影响的操作。
+- 不得随机轮换 User-Agent、批量并发、快速循环、无节制重试、端口横扫、目录爆破或大规模扫描。遇限速、验证码、WAF 或异常响应时先判断原因、调整节奏和验证路径；不得通过更换 UA 绕过当前方向的限制。出现真实业务异常时停止造成影响的操作。
 - OPSEC 不扩大授权范围；目标、主机、端口、路径或账号不在授权范围内时不得访问。
 - 优先引用平台代理和浏览器保存的证据；平台留痕缺失或需要补齐复现材料时，在任务产物目录保存必要的原始请求/响应及来源。原始证据受控保存，对外报告中的凭据与个人数据脱敏。`
 
@@ -40,6 +41,14 @@ type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 // each run — a prompt can subtract it from a fixed start stamp to reason about
 // elapsed time (e.g. a timed benchmark's "last N hours" window).
 func nowStr() string { return time.Now().Format("2006-01-02 15:04:05 MST") }
+
+// proxyUserinfoRE matches the user:pass@ of a URL.
+var proxyUserinfoRE = regexp.MustCompile(`://[^/@\s]+@`)
+
+// maskProxyCredentials strips credentials before a proxy URL enters a prompt or transcript.
+func maskProxyCredentials(s string) string {
+	return proxyUserinfoRE.ReplaceAllString(s, "://***@")
+}
 
 // renderSystem returns the rendered system-prompt BODY (段 [A]) for agentKey.
 // Precedence: the DB-stored template (if any) over the built-in default template

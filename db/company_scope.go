@@ -222,7 +222,13 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		return r, fmt.Errorf("空行")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
-	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
+	if addr, ipnet, err := net.ParseCIDR(raw); err == nil {
+		// IPv4-mapped 写法（::ffff:10.0.0.0/120）必须先按 IPv4 归一：按 128 位掩码算 ones 是 96，
+		// 既躲过下面的宽度检查，ipnet.String() 又会把它抹成 ::/96（prefix<96 时直接抹成 ::/n），
+		// 落库后匹配不到任何 IPv4 主机。归一后 /96 变成 IPv4 /0，被宽度检查拒掉。
+		if ipnet, err = normalizeIPv4MappedCIDR(addr, ipnet); err != nil {
+			return r, fmt.Errorf("%v: %s", err, raw)
+		}
 		ones, bits := ipnet.Mask.Size()
 		if bits == 32 && ones < 16 {
 			return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)

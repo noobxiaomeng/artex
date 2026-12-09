@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -84,9 +85,11 @@ type ToolSet struct {
 	GoalMet   bool
 	Reason    string
 	// concluded 非空表示规划器已用 conclude_no_high_impact 收束：之后不再派发，本轮结束时 Plan 回 met。
-	concluded string
-	writes    WriteCounts
-	writesMu  sync.Mutex // 保护 writes：空转止损在 run 进行中就要读它，而工具可能并发写
+	concluded       string
+	writes          WriteCounts
+	writesMu        sync.Mutex // 保护 writes：空转止损在 run 进行中就要读它，而工具可能并发写
+	lineageMu       sync.Mutex
+	lineageWarnings map[int64]string
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -287,6 +290,8 @@ func (t *ToolSet) ListWorkerTracesTool() actool.CoreTool   { return t.listWorker
 func (t *ToolSet) SearchWorkerTracesTool() actool.CoreTool { return t.searchAllWorkerTraces() }
 func (t *ToolSet) NodeDetailTool() actool.CoreTool         { return t.nodeDetail() }
 func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() }
+func (t *ToolSet) AddIntentTool() actool.CoreTool          { return t.addIntent() }
+func (t *ToolSet) SetGoalsTool() actool.CoreTool           { return t.setGoals() }
 
 // SetEnrich wires the async enrichment engine (DNS/HTTP auto-completion).
 func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
@@ -630,24 +635,30 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
 	// findings_total 只数有效漏洞：人工 ignored/false_positive 与 SRC 裁决
 	// rejected 的不计入（此前全计入 → 目标判定被误报虚高）。
-	effective := len(vulnNodes)
+	// Counts are real aggregates; the node windows below are display-only.
+	effective := 0
+	if total, err := t.ts.CountByKind(db.KindFinding); err == nil {
+		effective = total
+	} else {
+		effective = len(vulnNodes)
+	}
 	if t.as != nil {
 		if tid, err := t.ts.TaskID(); err == nil && tid > 0 {
 			if meta, merr := t.as.FindingMetaByNodeID(tid); merr == nil && len(meta) > 0 {
-				effective = 0
-				for _, n := range vulnNodes {
-					if mm, ok := meta[n.ID]; ok {
-						if mm.Status == "ignored" || mm.Status == "false_positive" || mm.IntakeStatus == "rejected" {
-							continue
-						}
+				for _, mm := range meta {
+					if mm.Status == "ignored" || mm.Status == "false_positive" || mm.IntakeStatus == "rejected" {
+						effective--
 					}
-					effective++
 				}
 			}
 		}
 	}
 	out["findings_total"] = effective // 有效漏洞总数（目标判定看它，已剔除误报/不收录）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)     // 探索事实/结论数（含否定结论）
+	if facts, err := t.ts.CountByKind(db.KindFact); err == nil {
+		out["facts"] = facts // 真实总数，不受展示窗口限制
+	} else {
+		out["facts"] = len(factNodes)
+	}
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
@@ -1267,6 +1278,21 @@ var intentAgentAllowlist = map[string]bool{"fofa_scout": true}
 // 约束：意图只能锚在已确认知识上——每个 parent_id 必须是已存在的 fact/finding
 // 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
 // 这样"每个意图都连到 fact 节点、且是发现驱动而非凭空规划"从创建路径上被强制。
+func (t *ToolSet) noteLineageWarning(intentID int64) {
+	t.lineageMu.Lock()
+	defer t.lineageMu.Unlock()
+	if t.lineageWarnings == nil {
+		t.lineageWarnings = map[int64]string{}
+	}
+	t.lineageWarnings[intentID] = "意图已创建，但上游血缘边写入失败；请重试或人工核对其来源，当前结果不包含原始数据库错误。"
+}
+
+func (t *ToolSet) takeLineageWarning(intentID int64) string {
+	t.lineageMu.Lock()
+	defer t.lineageMu.Unlock()
+	return t.lineageWarnings[intentID]
+}
+
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
@@ -1336,15 +1362,23 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
+	// A committed node without its lineage edge is still usable, but the model
+	// must see the gap; raw database details stay in the server log.
 	for _, parent := range parents {
-		_ = t.ts.Link(parent, db.RelDerivedFrom, id)
+		if err := t.ts.Link(parent, db.RelDerivedFrom, id); err != nil {
+			log.Printf("[lineage] intent %d parent %d link failed: %v", id, parent, err)
+			t.noteLineageWarning(id)
+		}
 	}
 	// a top-level intent (no explicit parent) connects to the origin fact, so every
 	// intent still traces back to a fact node — at task start the only fact is the
 	// origin, and the first intents derive from it.
 	if len(parents) == 0 {
 		if origin, _ := t.ts.OriginFactID(); origin > 0 {
-			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
+			if err := t.ts.Link(origin, db.RelDerivedFrom, id); err != nil {
+				log.Printf("[lineage] intent %d origin %d link failed: %v", id, origin, err)
+				t.noteLineageWarning(id)
+			}
 		}
 	}
 	return id, nil
@@ -1380,6 +1414,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			warnings := map[string]string{}
 			createdAny := false
 			highImpactOnly := t.highImpactOnly()
 			for i, it := range items {
@@ -1394,6 +1429,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 					continue
 				}
 				ids[i] = id
+				if warning := t.takeLineageWarning(id); warning != "" {
+					warnings[strconv.Itoa(i)] = warning
+				}
 				createdAny = true
 			}
 
@@ -1409,9 +1447,17 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
+				return actool.Text(fmt.Sprintf("intent created: %d", ids[0]) + func() string {
+					if warning := t.takeLineageWarning(ids[0]); warning != "" {
+						return "\n警告：" + warning
+					}
+					return ""
+				}()), nil
 			}
 			out := map[string]any{"ids": ids}
+			if len(warnings) > 0 {
+				out["warnings"] = warnings
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
@@ -1503,7 +1549,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"intent_id":    idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
-		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
+		"traffic_refs": map[string]any{"type": "array", "maxItems": db.MaxTrafficRefsPerFinding, "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
 		"reproduction": ReproductionSchema(),
 		"cve":          FindingCVESchema(),
@@ -1555,11 +1601,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			t.emitGate("rejected", "bad_severity", a.VulnClass, a.Severity, 0)
 			return actool.Errorf(fmt.Sprintf("severity 必须是 critical|high|medium|low 之一（收到 %q）；请修正后重新上报", a.Severity)), nil
 		}
-		// 「只做中高危」的入库门槛（现为 SRC 档 / mode=src，且收录规则没有声明收录低危）：低危不落库——
-		// 不留节点、不留 finding 行、不唤醒规划器。出路是 record_fact；文案写明不许为了过关虚报级别
-		// （被打回两次的模型倾向于改标签而不是放弃）。
+		originalSeverity := a.Severity
+		capped, cappedHit := db.CapSeverity(a.VulnClass, originalSeverity)
+		if cappedHit && capped != originalSeverity {
+			a.Severity = capped
+		}
+		// 「只做中高危」看锚定后的最终级别；被拒时不再登记压级事件。
 		if a.Severity == "low" && t.highImpactOnly() {
-			t.emitGate("rejected", "src_low_gate", a.VulnClass, a.Severity, 0)
+			event := db.FindingGateEvent{TaskID: t.taskID, IntentID: 0, Gate: "src_low_gate", VulnClass: a.VulnClass, Severity: a.Severity, Action: "rejected"}
+			if originalSeverity != a.Severity {
+				event.Meta = map[string]any{"from": originalSeverity}
+			}
+			t.gateEvent(event)
 			return actool.Errorf(fmt.Sprintf(
 				"本任务只做中高危（SRC 档：收录规则未声明收录低危），severity=%s 本次不予入库。"+
 					"注意：这是【收录门槛】，不是让你把级别改高——如果你判断它确实只是这一级，请保持原判并用 record_fact 记一条事实"+
@@ -1576,16 +1629,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf("evidence 缺可复现证据形态：请附上触发证据原文——HTTP 请求/响应关键行、执行命令与输出、或差分对照（改前改后/带权与不带权）。一句话结论不算证据；触发不了就改用 record_fact 记 inferred。"), nil
 		}
 		var severityNote string
-		if capped, hit := db.CapSeverity(a.VulnClass, a.Severity); hit && capped != a.Severity {
+		if cappedHit && capped != originalSeverity {
 			severityNote = fmt.Sprintf(
 				"定级已按 SRC 收录锚定从 %s 调整为 %s（%s 类问题常规定级 %s）；同类问题请直接按此口径定级",
-				a.Severity, capped, a.VulnClass, capped)
+				originalSeverity, capped, a.VulnClass, capped)
 			if t.gateEvent != nil {
 				t.gateEvent(db.FindingGateEvent{TaskID: t.taskID, IntentID: pid(a.IntentID), Gate: "severity_cap",
 					VulnClass: a.VulnClass, Severity: capped, Action: "capped",
-					Meta: map[string]any{"from": a.Severity}})
+					Meta: map[string]any{"from": originalSeverity}})
 			}
-			a.Severity = capped
 		}
 		// 血缘兜底：模型漏传 intent_id 时，用本 ToolSet 的 owner 节点补上
 		//（worker 的 owner 即其执行意图），保证 finding→intent 的 yields 边
@@ -1670,9 +1722,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 // hasVerifiableEvidence 判别 evidence 是否带结构化证据形态（XBow 式可复现门槛）。
 // 宽松正则：命中任一类即过——HTTP 请求行/curl/wget、响应特征（状态码/响应头/JSON 字段）、
 // 命令输出（shell 提示符/命令行）、差分对照关键词。只挡"一句话纯断言"。
-var reEvidenceHTTP = regexp.MustCompile(`(?i)(GET|POST|PUT|DELETE|PATCH)\s+/\S*\s+HTTP/|(curl|wget|httpie)|https?://\S+/`)
-var reEvidenceResp = regexp.MustCompile(`(?i)(HTTP/1\.[01]|HTTP/2)?\s*[4523]\d\d\s|^\s*(HTTP/|status[_ ]?code|"code"\s*:)|(content-type|set-cookie|www-authenticate)\s*:`)
-var reEvidenceShell = regexp.MustCompile(`(?m)^\s*(\$|#|>)\s*\S{4,}|(nmap|sqlmap|ffuf|dig|nslookup|whois|python3?|openssl)`)
+var reEvidenceHTTP = regexp.MustCompile(`(?i)(GET|POST|PUT|DELETE|PATCH)\s+/\S*\s+HTTP/|\b(curl|wget|httpie)\b|https?://\S+/`)
+var reEvidenceResp = regexp.MustCompile(`(?i)(HTTP/1\.[01]|HTTP/2)?\s*[4523]\d\d\s|^\s*(HTTP/|status[_ ]?code|"code"\s*:)|\b(content-type|set-cookie|www-authenticate)\s*:`)
+var reEvidenceShell = regexp.MustCompile(`(?m)^\s*(\$|#|>)\s*\S{4,}|\b(nmap|sqlmap|ffuf|dig|nslookup|whois|python3?|openssl)\b`)
 var reEvidenceDiff = regexp.MustCompile(`对照|差分|返回不同|响应不同|带权限|不带|无 Cookie|匿名请求|改前|改后|两次请求|稳定\s*\d+\s*次`)
 
 func hasVerifiableEvidence(ev string) bool {
@@ -1786,7 +1838,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 							intel.AssetIDs = pidList(it.AssetIDs)
 						}
 						if _, err := t.saveIntelligence(ctx, id, intel); err != nil {
-							errs[strconv.Itoa(i)] = fmt.Sprintf("事实 #%d 已保存，情报未保存：%s", id, err)
+							errs[strconv.Itoa(i)] = fmt.Sprintf("事实 #%d 已保存，情报未保存：%s", id, intelligenceStoreErrorText("写入", err))
 							break
 						}
 					}
@@ -2158,23 +2210,9 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 			if intentNode == nil || intentNode.Kind != db.KindIntent {
 				return actool.Errorf("intent_id 不属于本任务或其直接关联任务"), nil
 			}
-			acts, _, err := t.ts.ActivityListWithSources(id, 0, 1000)
+			pick, _, err := t.ts.ActivityFinalOutputWithSources(id)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
-			}
-			var chosen, fallback *db.Activity
-			for i := range acts {
-				switch acts[i].Kind {
-				case "result":
-					chosen = &acts[i]
-					fallback = &acts[i]
-				case "text":
-					fallback = &acts[i]
-				}
-			}
-			pick := chosen
-			if pick == nil {
-				pick = fallback
 			}
 			if pick == nil {
 				if intentNode.Inherited {

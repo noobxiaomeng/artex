@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { api } from "@/lib/api";
 import type { Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 // Radix Select 不允许空串当选项值，用这个哨兵表示「不留档」。
 const NO_TASK = "none";
@@ -54,13 +55,14 @@ export function RepeaterTaskSelect({
       </SelectTrigger>
       <SelectContent>
         <SelectGroup>
-          <SelectItem value={NO_TASK}>不留档</SelectItem>
+          <SelectItem value={NO_TASK}><UIText message="supplement.noRecord" /></SelectItem>
           {tasks === null ? (
             <SelectItem value="loading" disabled>
-              正在读取任务…
+
+              <UIText message="supplement.loadingTasks" />
             </SelectItem>
           ) : null}
-          {missing ? <SelectItem value={value}>#{value}（已不在任务清单里）</SelectItem> : null}
+          {missing ? <SelectItem value={value}>#{value}<UIText message="supplement.taskNotInList" /></SelectItem> : null}
           {tasks?.map((task) => (
             <SelectItem key={task.id} value={task.id}>
               <span className="truncate">

@@ -46,6 +46,11 @@ type TrafficRef struct {
 	Note      string `json:"note"`
 }
 
+// MaxTrafficRefsPerFinding 是一次登记 / 绑定最多能带的流量引用条数。它是 schema、HTTP 与
+// hint 交接的唯一收口（NormalizeTrafficRefs）上的硬上限：每条引用都要读全文、写快照，条数
+// 不设限时一次调用就能让服务端驻留数百 MB 堆并长时间持有证据写锁。
+const MaxTrafficRefsPerFinding = 50
+
 func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 	out := make([]TrafficRef, 0, len(refs))
 	seen := map[string]bool{}
@@ -63,6 +68,9 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 		if !seen[ref.TrafficID] {
 			out = append(out, ref)
 			seen[ref.TrafficID] = true
+		}
+		if len(out) > MaxTrafficRefsPerFinding {
+			return nil, InputErr("流量引用最多 %d 条", MaxTrafficRefsPerFinding)
 		}
 	}
 	return out, nil

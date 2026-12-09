@@ -114,7 +114,7 @@ test("不认识的 kind 原样显示，不丢", () => {
 
 test("漏洞详情页有「时间线」页签，挂的是 FindingTimeline", () => {
   const page = readFileSync(new URL("../app/(main)/function/findings/detail/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /<TabsTrigger value="timeline">时间线<\/TabsTrigger>/);
+  assert.match(page, /<TabsTrigger value="timeline">\{ui\("finding\.timeline"\)\}<\/TabsTrigger>/);
   assert.match(page, /<FindingTimeline findingId=\{finding\.id\} \/>/);
   assert.match(page, /import \{ FindingTimeline \} from "@\/components\/finding-timeline";/);
 });

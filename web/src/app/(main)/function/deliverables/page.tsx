@@ -24,6 +24,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { translateFixedUIText } from "@/i18n/fixed-ui-text";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import type { ReportListResponse, ReportRecord } from "@/lib/types";
 
 const PAGE_SIZE = 50;
@@ -31,10 +33,11 @@ const PAGE_SIZE = 50;
 const MAX_REPORTS = 500;
 
 const SEVERITY_LABEL: Array<[string, string, string]> = [
-  ["critical", "严重", "border-red-500/40 text-red-700 dark:text-red-400"],
-  ["high", "高危", "border-orange-500/40 text-orange-700 dark:text-orange-400"],
-  ["medium", "中危", "border-amber-500/40 text-amber-700 dark:text-amber-400"],
-  ["low", "低危", "border-emerald-500/40 text-emerald-700 dark:text-emerald-400"],
+  ["critical", "fixed.critical", "border-red-500/40 text-red-700 dark:text-red-400"],
+  ["high", "fixed.high", "border-orange-500/40 text-orange-700 dark:text-orange-400"],
+  ["medium", "fixed.medium", "border-amber-500/40 text-amber-700 dark:text-amber-400"],
+  ["low", "fixed.low", "border-emerald-500/40 text-emerald-700 dark:text-emerald-400"],
+  ["unassessed", "fixed.unassessed", "border-slate-500/40 text-slate-700 dark:text-slate-400"],
 ];
 
 function fmtTime(iso: string): string {
@@ -62,6 +65,7 @@ function ReportRow({
   onDownload: (record: ReportRecord, format: "docx" | "md") => void;
   onDelete: (record: ReportRecord) => void;
 }) {
+  const { ui } = useUITranslation();
   const previewHref = `/function/deliverables/report?id=${encodeURIComponent(record.id)}`;
   return (
     <TableRow>
@@ -73,15 +77,15 @@ function ReportRow({
           <span className="truncate text-[11px] text-muted-foreground">
             #{record.id}
             {record.client ? ` · ${record.client}` : ""}
-            {record.include_overview ? " · 带概览" : ""}
-            {record.include_detailed ? " · 带详细报告" : ""}
+            {record.include_overview ? ` · ${ui("fixed.overviewIncluded")}` : ""}
+            {record.include_detailed ? ` · ${ui("fixed.detailsIncluded")}` : ""}
           </span>
         </div>
       </TableCell>
       <TableCell className="max-w-[14rem] truncate text-xs text-muted-foreground">
         {record.task_id ? (
           <Link href={`/function/tasks/detail?id=${record.task_id}`} className="hover:underline">
-            任务 #{record.task_id}
+            {translateFixedUIText(`任务 #${record.task_id}`, ui)}
           </Link>
         ) : (
           "—"
@@ -89,15 +93,15 @@ function ReportRow({
       </TableCell>
       <TableCell>
         <span className="flex flex-wrap items-center gap-1 text-xs tabular-nums">
-          <span>{record.finding_count} 个</span>
+          <span>{ui("fixed.reportCount", { count: record.finding_count })}</span>
           {record.incomplete > 0 ? (
             <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal text-amber-700 dark:text-amber-400">
-              {record.incomplete} 待补录
+              {ui("fixed.incompleteCount", { count: record.incomplete })}
             </Badge>
           ) : null}
           {SEVERITY_LABEL.filter(([key]) => (record.stats[key] ?? 0) > 0).map(([key, label, cls]) => (
             <Badge key={key} variant="outline" className={`h-4 px-1 text-[10px] font-normal ${cls}`}>
-              {label} {record.stats[key]}
+              {ui(label)} {record.stats[key]}
             </Badge>
           ))}
         </span>
@@ -105,7 +109,7 @@ function ReportRow({
       <TableCell className="text-xs whitespace-nowrap text-muted-foreground">{fmtTime(record.created_at)}</TableCell>
       <TableCell className="pr-4 text-right">
         <div className="flex items-center justify-end gap-0.5">
-          <Button asChild size="icon-sm" variant="ghost" aria-label="预览报告" title="预览">
+          <Button asChild size="icon-sm" variant="ghost" aria-label={ui("fixed.previewReport")} title={ui("fixed.preview")}>
             <Link href={previewHref}>
               <EyeIcon />
             </Link>
@@ -114,8 +118,8 @@ function ReportRow({
             type="button"
             size="icon-sm"
             variant="ghost"
-            aria-label="导出 Word"
-            title="导出 Word"
+            aria-label={ui("fixed.exportWord")}
+            title={ui("fixed.exportWord")}
             disabled={busyKey !== null}
             onClick={() => onDownload(record, "docx")}
           >
@@ -125,8 +129,8 @@ function ReportRow({
             type="button"
             size="icon-sm"
             variant="ghost"
-            aria-label="下载 Markdown"
-            title="下载 Markdown"
+            aria-label={ui("fixed.downloadMarkdown")}
+            title={ui("fixed.downloadMarkdown")}
             disabled={busyKey !== null}
             onClick={() => onDownload(record, "md")}
           >
@@ -170,12 +174,13 @@ function ReportRecords({
   onDownload: (record: ReportRecord, format: "docx" | "md") => void;
   onDelete: (record: ReportRecord) => void;
 }) {
+  const { ui } = useUITranslation();
   if (error) {
     return (
       <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-sm text-destructive">
-        读报告记录失败：{error}
+        {ui("fixed.reportsLoadFailed", { message: error })}
         <Button size="sm" variant="outline" onClick={onRetry}>
-          重试
+          {ui("common.retry")}
         </Button>
       </div>
     );
@@ -183,7 +188,7 @@ function ReportRecords({
   if (loading) {
     return (
       <div className="mx-4 flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-        <Loader2Icon className="size-4 animate-spin" /> 加载中…
+        <Loader2Icon className="size-4 animate-spin" /> {ui("common.loading")}
       </div>
     );
   }
@@ -191,9 +196,9 @@ function ReportRecords({
     return (
       <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">
         <FileTextIcon className="size-8 opacity-40" />
-        还没有报告。选一个任务、勾上已确认的漏洞就能生成。
+        {ui("fixed.noReports")}
         <Button size="sm" onClick={onCreate}>
-          生成交付报告
+          {ui("fixed.createReport")}
         </Button>
       </div>
     );
@@ -203,11 +208,11 @@ function ReportRecords({
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead className="pl-4">报告</TableHead>
-            <TableHead>任务</TableHead>
-            <TableHead>漏洞</TableHead>
-            <TableHead>生成时间</TableHead>
-            <TableHead className="pr-4 text-right">操作</TableHead>
+            <TableHead className="pl-4">{ui("fixed.report")}</TableHead>
+            <TableHead>{ui("fixed.task")}</TableHead>
+            <TableHead>{ui("fixed.findings")}</TableHead>
+            <TableHead>{ui("fixed.generatedAt")}</TableHead>
+            <TableHead className="pr-4 text-right">{ui("fixed.actions")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -218,7 +223,7 @@ function ReportRecords({
       </Table>
       {total > reports.length ? (
         <div className="border-t py-3 text-center text-xs text-muted-foreground">
-          只列出最近 {reports.length} 份，共 {total} 份。
+          {ui("fixed.reportsTruncated", { shown: reports.length, total })}
         </div>
       ) : null}
     </>
@@ -230,6 +235,7 @@ function ReportRecords({
  * 预览、导出 Word、下载 Markdown 都从快照出。深链：?task=<id>&new=1 直接打开向导并预选任务；?finding=<id> 预选那条漏洞。
  */
 function DeliverablesInner() {
+  const { ui } = useUITranslation();
   const searchParams = useSearchParams();
   const router = useRouter();
   const openNew = searchParams.get("new") === "1";
@@ -327,22 +333,22 @@ function DeliverablesInner() {
     <div className="flex flex-1 flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">交付报告</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{ui("fixed.reportsTitle")}</h1>
           <p className="text-muted-foreground text-sm">
-            每个漏洞固定五段：标题 / 危害 / 描述 / 复现 / 修复建议。报告是生成时的快照，预览与导出都从快照出。
+            {ui("fixed.reportsDescription")}
           </p>
         </div>
         <Button type="button" size="sm" onClick={openBuilder}>
           <SparklesIcon data-icon="inline-start" />
-          生成交付报告
+          {ui("fixed.createReport")}
         </Button>
       </div>
 
       <div className="grid grid-cols-3 gap-2">
         {[
-          { label: "已生成报告", value: stats.reports },
-          { label: "覆盖任务", value: stats.tasks },
-          { label: "导出漏洞", value: stats.findings },
+          { label: ui("fixed.generatedReports"), value: stats.reports },
+          { label: ui("fixed.coveredTasks"), value: stats.tasks },
+          { label: ui("fixed.exportedFindings"), value: stats.findings },
         ].map((item) => (
           <Card key={item.label} className="py-0">
             <CardContent className="flex items-center gap-2.5 px-3.5 py-3">
@@ -361,12 +367,12 @@ function DeliverablesInner() {
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-sm">报告记录</CardTitle>
-            <CardDescription>点「预览」检查版式，确认无误后导出 Word 或下载 Markdown。</CardDescription>
+            <CardTitle className="text-sm">{ui("fixed.reportRecords")}</CardTitle>
+            <CardDescription>{ui("fixed.reportRecordsHint")}</CardDescription>
           </div>
           <Button size="sm" variant="outline" onClick={openBuilder}>
             <PlusIcon data-icon="inline-start" />
-            新建报告
+            {ui("fixed.newReport")}
           </Button>
         </CardHeader>
         <CardContent className="px-0">
@@ -400,13 +406,11 @@ function DeliverablesInner() {
       <AlertDialog open={pendingDelete !== null} onOpenChange={(next) => !next && setPendingDelete(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除报告「{pendingDelete?.title}」？</AlertDialogTitle>
-            <AlertDialogDescription>
-              报告快照会从列表移除，漏洞本身不受影响；已经导出的 Word / Markdown 文件不受影响。
-            </AlertDialogDescription>
+            <AlertDialogTitle>{ui("fixed.deleteReportTitle", { title: pendingDelete?.title ?? "" })}</AlertDialogTitle>
+            <AlertDialogDescription>{ui("fixed.deleteReportDescription")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>{ui("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleting}
               onClick={(event) => {
@@ -414,7 +418,7 @@ function DeliverablesInner() {
                 void confirmDelete();
               }}
             >
-              {deleting ? "删除中…" : "删除"}
+              {deleting ? ui("fixed.deleting") : ui("fixed.delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

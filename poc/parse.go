@@ -255,11 +255,16 @@ func encodeNode(n *yaml.Node) string {
 // 那个数组里取。都找不到回空串，正文改由 JSON 序列化兜底。
 func itemNode(root *yaml.Node, i int) *yaml.Node {
 	seq := root
-	if root != nil && root.Kind == yaml.MappingNode {
+	// Decoder 返回 DocumentNode；先解到真正的映射 / 序列，不能在这里恒回空标量。
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		seq = root.Content[0]
+	}
+	if seq != nil && seq.Kind == yaml.MappingNode {
+		mapping := seq.Content
 		seq = nil
-		for k := 0; k+1 < len(root.Content); k += 2 {
-			if slices.Contains(wrapperKeys, normalizeKey(root.Content[k].Value)) && root.Content[k+1].Kind == yaml.SequenceNode {
-				seq = root.Content[k+1]
+		for k := 0; k+1 < len(mapping); k += 2 {
+			if slices.Contains(wrapperKeys, normalizeKey(mapping[k].Value)) && mapping[k+1].Kind == yaml.SequenceNode {
+				seq = mapping[k+1]
 				break
 			}
 		}
@@ -392,6 +397,11 @@ func productOf(cpe string) string {
 // genericEntries 把通用结构翻成条目。whole 是这份文档的原文（单个对象没写 content 时当正文）；
 // elementText 给出数组里第 i 个元素自己的原文（YAML 用节点重新编码），给不出就按 JSON 重新序列化。
 func genericEntries(v any, fallback, whole string, elementText func(i int) string) ([]Input, error) {
+	// 只有包了一层的对象在这里展开；单个对象仍保留整份文档原文。
+	_, isWrapper := v.(map[string]any)
+	if isWrapper && elementText == nil {
+		elementText = func(int) string { return "" }
+	}
 	var items []any
 	switch t := v.(type) {
 	case map[string]any:

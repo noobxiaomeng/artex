@@ -129,11 +129,12 @@ func TestFilterToolsByProfileRemovesExactNames(t *testing.T) {
 }
 
 // TestFilterSkillNamesByProfile 按 skill 目录名精确剔除，保序。
+// 用随版本带的两个真名字做夹具：fofa-src 精确剔除、web-fingerprint-fofa 不得被前缀误伤。
 func TestFilterSkillNamesByProfile(t *testing.T) {
-	rt := &taskprofile.Runtime{Key: "redteam", DisabledSkills: []string{"clown-src", "fofa-src"}}
-	names := []string{"clown-src", "clown-src2", "fofa-src", "general-src"}
+	rt := &taskprofile.Runtime{Key: "redteam", DisabledSkills: []string{"fofa-src"}}
+	names := []string{"fofa-src", "fofa", "web-fingerprint-fofa", "api-recon"}
 	got := FilterSkillNamesByProfile(rt, names)
-	want := []string{"clown-src2", "general-src"}
+	want := []string{"fofa", "web-fingerprint-fofa", "api-recon"}
 	if !profileSameStrings(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -196,8 +197,8 @@ func TestAllowsTool(t *testing.T) {
 }
 
 // TestRuntimeWithEmptyTablesFiltersNothing 档位挂上了、三张禁用表为空：四个函数都不删。
-// 2026-12-04 起通用档禁了 clown-src，不再是三张表全空的例子（真 yaml 的对照见下面的
-// TestShippedProfilesClownSrcIsSrcOnly）；这里只钉「空表 = 不过滤」这一条性质。
+// 这里只钉「空表 = 不过滤」这一条性质（真 yaml 的对照见下面的
+// TestShippedProfilesFofaSrcIsRedteamOnly）。
 func TestRuntimeWithEmptyTablesFiltersNothing(t *testing.T) {
 	rt := &taskprofile.Runtime{Key: "src"}
 	tools := []actool.CoreTool{profileFakeTool("Bash"), profileFakeTool("mcp__srv__scan"), profileFakeTool("WebFetch")}
@@ -220,18 +221,19 @@ func TestRuntimeWithEmptyTablesFiltersNothing(t *testing.T) {
 	}
 }
 
-// TestShippedProfilesClownSrcIsSrcOnly 用内嵌的真 yaml 过滤：clown-src 只在 SRC 档可见。
-// 2026-12-04 老大定：它是「挖 SRC」的打法库（名字常驻提示词，调用时整篇正文注入），通用档没有必要带。
-// 谁把 general.yaml 或 src.yaml 的禁用表改回去，这条就红。
-func TestShippedProfilesClownSrcIsSrcOnly(t *testing.T) {
+// TestShippedProfilesFofaSrcIsRedteamOnly 用内嵌的真 yaml 过滤：fofa-src 在红队档被剔除。
+// 2026-12-04 起随版本带的 skill 只剩 4 个，fofa-src 是唯一被档位禁用的（redteam.yaml 的 disabled_skills）；
+// 通用档与 SRC 档的禁用表为空，四个 skill 全保留。谁改了这三份 yaml 的禁用表，这条就红。
+func TestShippedProfilesFofaSrcIsRedteamOnly(t *testing.T) {
+	all := []string{"api-recon", "playwright-cli", "fofa-src", "web-fingerprint-fofa"}
 	cases := []struct {
 		name string
 		key  string
 		want []string
 	}{
-		{"通用档剔除 clown-src", "general", []string{"api-recon"}},
-		{"SRC 档保留 clown-src", "src", []string{"api-recon", "clown-src"}},
-		{"红队档剔除 clown-src", "redteam", []string{"api-recon"}},
+		{"通用档全保留", "general", all},
+		{"SRC 档全保留", "src", all},
+		{"红队档剔除 fofa-src", "redteam", []string{"api-recon", "playwright-cli", "web-fingerprint-fofa"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -239,7 +241,7 @@ func TestShippedProfilesClownSrcIsSrcOnly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load(%s) 报错: %v", c.key, err)
 			}
-			got := FilterSkillNamesByProfile(taskprofile.RuntimeFromDefinition(def), []string{"api-recon", "clown-src"})
+			got := FilterSkillNamesByProfile(taskprofile.RuntimeFromDefinition(def), all)
 			if !profileSameStrings(got, c.want) {
 				t.Fatalf("%s 档过滤后 = %v，want %v", c.key, got, c.want)
 			}

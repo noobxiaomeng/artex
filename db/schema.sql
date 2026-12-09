@@ -241,6 +241,7 @@ END $$;
 CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
+CREATE INDEX IF NOT EXISTS idx_expnodes_created  ON exploration_nodes(created_at DESC);
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
 CREATE TRIGGER trg_expnodes_upd BEFORE UPDATE ON exploration_nodes
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -362,7 +363,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','jev')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','gemini','jev')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -390,7 +391,7 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     --   ''                      = max_tokens(默认，兼容绝大多数网关)
     --   'max_completion_tokens' = 新字段；OpenAI 推理模型(o 系列/GPT-5)只认它，
     --                             发 max_tokens 会被 unsupported_parameter 拒绝。
-    -- anthropic(max_tokens 必填)与 openai-responses(max_output_tokens)自带字段名，不受此值影响。
+    -- anthropic(max_tokens 必填)、openai-responses(max_output_tokens)与 gemini(maxOutputTokens)自带字段名，不受此值影响。
     max_tokens_field TEXT NOT NULL DEFAULT '',
     -- 自定义会话头：非空时每次请求带一个该名字的 HTTP 头，头值=当前运行的 session id
     -- (chat 会话/worker 意图)。用于某些按 session-id 头做提示缓存/粘性路由的网关。''=不发送。
@@ -415,11 +416,11 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS priority     INTEGER NOT NULL 
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL DEFAULT false;
 -- 流式开关；补旧库。默认 true = 保持既有的流式行为，旧配置无感升级。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL DEFAULT true;
--- 放开 format 约束以容纳 openai-responses(OpenAI Responses API)和 Jev System One；补旧库。
--- 每次启动执行,幂等:先删旧 CHECK 再建含三值的新 CHECK。
+-- 放开 format 约束以容纳 openai-responses(OpenAI Responses API)、gemini(Google Gemini)和 Jev System One；补旧库。
+-- 每次启动执行,幂等:先删旧 CHECK 再建新 CHECK。
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses','jev'));
+    CHECK (format IN ('openai','anthropic','openai-responses','gemini','jev'));
 
 -- 输出上限及其字段名；补旧库。默认 0 / '' = 不发送上限、沿用 max_tokens 字段名，
 -- 旧配置行为完全不变。
@@ -953,6 +954,7 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_ts    ON skill_usage(ts DESC);
 
 -- 工具调用账本（见 db/tool_usage.go）。一次实际 CoreTool.Call 一行，只记归属维度，
 -- 不保存工具参数或返回内容。刻意不设外键，任务、会话或自定义工具删除后仍保留统计。
@@ -968,6 +970,7 @@ CREATE TABLE IF NOT EXISTS tool_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_tool_usage_ts   ON tool_usage(ts DESC);
 
 -- =====================================================================
 -- G2. 能力度量底座（append-only 账本，见 db/finding_events.go）
@@ -1075,12 +1078,23 @@ CREATE TABLE IF NOT EXISTS conversations (
     title          TEXT NOT NULL DEFAULT '',
     llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     pinned_at      TIMESTAMPTZ,
+    -- 这条对话实际执行命令时使用的沙箱。空表示尚未写入，读取时再按漏洞报告回退。
+    sandbox_scope    TEXT NOT NULL DEFAULT '',
+    sandbox_owner_id TEXT NOT NULL DEFAULT '',
+    -- 带任务起跑的运行（合并触发、复测、资产梳理、单任务触发、整理 / 补写报告）把任务集合写在这里：
+    -- 并集、只增不减。进程内登记表随进程消失，追问轮在重启之后靠这一列读回任务归属。
+    -- 任务被删除时这一列不会跟着清（没有外键，删任务不碰会话）：旧任务号留着，范围仍限在那个号上。
+    bound_task_ids  BIGINT[] NOT NULL DEFAULT '{}',
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS sandbox_scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS sandbox_owner_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS bound_task_ids BIGINT[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_created ON conversations(created_at DESC);
 DROP TRIGGER IF EXISTS trg_conversations_upd ON conversations;
 CREATE TRIGGER trg_conversations_upd BEFORE UPDATE ON conversations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1104,6 +1118,7 @@ CREATE TABLE IF NOT EXISTS conversation_activities (
 CREATE INDEX IF NOT EXISTS idx_conv_act ON conversation_activities(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, tool_use_id, id)
   WHERE kind IN ('tool_use', 'tool_result');
+CREATE INDEX IF NOT EXISTS idx_conv_act_created ON conversation_activities(created_at DESC);
 
 -- =====================================================================
 -- J. Agent 触发器
@@ -1176,6 +1191,9 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 CREATE INDEX IF NOT EXISTS idx_task_schedules_enabled ON task_schedules(enabled, id);
 ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS end_date DATE;
 ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_mode TEXT NOT NULL DEFAULT 'inherit';
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_pool_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS proxy_url TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_task_schedules_upd ON task_schedules;
 CREATE TRIGGER trg_task_schedules_upd BEFORE UPDATE ON task_schedules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1239,6 +1257,10 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_created ON intercept_pending(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_pending_task
+    ON intercept_pending(task_id, created_at DESC)
+    INCLUDE (agent_name)
+    WHERE status = 'pending';
 -- 补旧库:reason 列(已发版,加列要带 IF NOT EXISTS)。
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
 -- Detail payloads are lazy-loaded; NULL preserves the meaning of legacy history.
@@ -1279,6 +1301,8 @@ CREATE TABLE IF NOT EXISTS findings (
     -- 漏洞详细报告(Markdown)；默认空,仅详情页读取/展示,不进列表接口以免 payload 膨胀。
     report      TEXT NOT NULL DEFAULT '',
     report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
+    -- 人工备注；默认空，供漏洞详情页与列表记录复核/排查备忘。
+    remark      TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
@@ -1312,11 +1336,14 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS task_mode TEXT NOT NULL DEFAULT ''
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS src_rules_sha TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS intake_decided_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_findings_intake ON findings(intake_status);
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
+-- 会话追问轮按 report_conversation_id 反查「这个会话写过哪些任务的报告」，没有索引就是每轮全表扫。
+CREATE INDEX IF NOT EXISTS idx_findings_report_conversation ON findings(report_conversation_id) WHERE report_conversation_id IS NOT NULL;
 
 -- 手动复测属于独立会话；结论与原漏洞处置状态分开保存。
 CREATE TABLE IF NOT EXISTS finding_retests (
@@ -1337,6 +1364,7 @@ CREATE TABLE IF NOT EXISTS finding_retests (
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
+CREATE INDEX IF NOT EXISTS idx_finding_retests_created ON finding_retests(created_at DESC);
 
 -- 删除会话保留复测记录，同时解除尚未结束的复测占用。
 CREATE OR REPLACE FUNCTION stop_deleted_conversation_retest() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1441,6 +1469,7 @@ CREATE TABLE IF NOT EXISTS side_question_requests (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_side_request_running ON side_question_requests(session_key) WHERE status='running';
 CREATE INDEX IF NOT EXISTS idx_side_requests_history ON side_question_requests(session_key,ordinal DESC);
+CREATE INDEX IF NOT EXISTS idx_side_requests_created ON side_question_requests(created_at DESC);
 
 -- Additive v3 archive fields; old archives restore these as empty objects.
 ALTER TABLE side_question_sessions ADD COLUMN IF NOT EXISTS memory JSONB NOT NULL DEFAULT '{}';
@@ -1633,6 +1662,7 @@ CREATE TABLE IF NOT EXISTS finding_case_events (
     finding_ids JSONB NOT NULL DEFAULT '[]',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_finding_case_events_case ON finding_case_events(case_id);
 CREATE TABLE IF NOT EXISTS finding_case_suggestions (
     id BIGSERIAL PRIMARY KEY,
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -1648,6 +1678,9 @@ CREATE TABLE IF NOT EXISTS finding_case_suggestions (
 -- A suggestion is a group.  left_id/right_id remain compatibility anchors for
 -- old clients and are kept at the two smallest surviving member ids.
 ALTER TABLE finding_case_suggestions DROP CONSTRAINT IF EXISTS finding_case_suggestions_left_id_right_id_key;
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestions_left ON finding_case_suggestions(left_id);
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestions_right ON finding_case_suggestions(right_id);
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestions_task_state ON finding_case_suggestions(task_id, state);
 CREATE TABLE IF NOT EXISTS finding_case_suggestion_members (
     suggestion_id BIGINT NOT NULL REFERENCES finding_case_suggestions(id) ON DELETE CASCADE,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -1700,6 +1733,7 @@ CREATE TABLE IF NOT EXISTS finding_case_blocks (
     reason TEXT NOT NULL,
     PRIMARY KEY(left_id,right_id), CHECK(left_id < right_id)
 );
+CREATE INDEX IF NOT EXISTS idx_finding_case_blocks_right ON finding_case_blocks(right_id);
 CREATE OR REPLACE FUNCTION finding_case_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE cid BIGINT; remaining INTEGER;
 BEGIN
@@ -2047,3 +2081,51 @@ CREATE TABLE IF NOT EXISTS vulnintel.task_hints (
     PRIMARY KEY (task_id, cve_id)
 );
 CREATE INDEX IF NOT EXISTS idx_vulnintel_task_hints_cve ON vulnintel.task_hints(cve_id);
+-- =====================================================================
+-- MCP server (ARTEX 作为 MCP 服务端，供外部智能体编排任务)
+--   api_tokens       访问令牌：长期、可吊销、可限权，只存 SHA-256，明文仅创建时返回一次
+--   api_token_tasks  令牌建过的任务，用于并发/每小时限额
+--   mcp_audit_log    每次 tools/call 的审计记录
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id                 BIGSERIAL PRIMARY KEY,
+    name               TEXT NOT NULL,
+    -- SHA-256(明文) 的十六进制。令牌本身是 32 字节随机数，不需要 bcrypt 这类慢哈希。
+    token_hash         TEXT NOT NULL UNIQUE,
+    -- 明文前缀，仅用于在列表里辨认是哪一个令牌。
+    token_prefix       TEXT NOT NULL,
+    -- 权限范围：read / task:create / task:control，由 server 侧白名单校验。
+    scopes             JSONB NOT NULL DEFAULT '[]',
+    -- 限定企业：非空时只能在这些企业下建任务、也只能看到/控制这些企业下的任务。
+    company_ids        JSONB NOT NULL DEFAULT '[]',
+    -- 限额，0 = 不限。max_active_tasks 统计本令牌建的、尚未进入终态的任务(含暂停/排队)。
+    max_active_tasks   INTEGER NOT NULL DEFAULT 0,
+    max_tasks_per_hour INTEGER NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ,
+    last_used_at       TIMESTAMPTZ,
+    revoked_at         TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- task_id 不加外键：任务删除后这行仍要计入「每小时建任务数」，否则建了就删可绕过限额。
+CREATE TABLE IF NOT EXISTS api_token_tasks (
+    token_id   BIGINT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+    task_id    BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (token_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_api_token_tasks_recent ON api_token_tasks(token_id, created_at DESC);
+
+-- token_id 不加外键：令牌删除后审计仍要留存，token_name 冗余保存当时的名称。
+CREATE TABLE IF NOT EXISTS mcp_audit_log (
+    id          BIGSERIAL PRIMARY KEY,
+    token_id    BIGINT NOT NULL,
+    token_name  TEXT NOT NULL DEFAULT '',
+    tool        TEXT NOT NULL,
+    args        TEXT NOT NULL DEFAULT '',
+    ok          BOOLEAN NOT NULL,
+    result      TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

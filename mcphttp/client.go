@@ -73,11 +73,30 @@ type Client struct {
 	streamBody   io.ReadCloser
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
-	legacyMu     sync.Mutex
-	pendingMu    sync.Mutex
-	pending      map[int]chan *rpcResponse
-	streamErr    chan error
+	// legacySem serializes legacy round trips while allowing queued callers to
+	// observe their own context deadline instead of waiting behind a long call.
+	legacySem chan struct{}
+	pendingMu sync.Mutex
+	pending   map[int]chan *rpcResponse
+	// The stream error must remain visible to every caller, not only the first
+	// waiter that drains a one-shot channel.
+	streamErrMu  sync.Mutex
+	streamErrVal error
 	protocol     string
+}
+
+func (c *Client) setStreamErr(err error) {
+	c.streamErrMu.Lock()
+	if c.streamErrVal == nil {
+		c.streamErrVal = err
+	}
+	c.streamErrMu.Unlock()
+}
+
+func (c *Client) streamErrValue() error {
+	c.streamErrMu.Lock()
+	defer c.streamErrMu.Unlock()
+	return c.streamErrVal
 }
 
 func normalizeHeaders(headers map[string]string) (map[string]string, error) {
@@ -167,8 +186,8 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		streamBody:   resp.Body,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
+		legacySem:    make(chan struct{}, 1),
 		pending:      make(map[int]chan *rpcResponse),
-		streamErr:    make(chan error, 1),
 		protocol:     legacySSEProtocolVersion,
 	}
 	go c.readLegacySSE(reader)
@@ -214,10 +233,7 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 		line, err := r.ReadString('\n')
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				select {
-				case c.streamErr <- err:
-				default:
-				}
+				c.setStreamErr(err)
 			}
 			return
 		}
@@ -479,10 +495,22 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
-	// Serializing calls keeps the first implementation deterministic while the
-	// shared SSE reader still handles asynchronous delivery.
-	c.legacyMu.Lock()
-	defer c.legacyMu.Unlock()
+	// Serializing calls keeps asynchronous delivery deterministic. The semaphore
+	// also observes ctx so a short-deadline call does not inherit a long wait.
+	select {
+	case c.legacySem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.legacySem }()
+
+	// A dead stream cannot answer a new POST; report its sticky cause before a
+	// connection error from an already-closed endpoint hides the real failure.
+	select {
+	case <-c.streamDone:
+		return nil, c.streamClosedErr()
+	default:
+	}
 
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -520,14 +548,29 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	if !expectResp {
 		return nil, nil
 	}
+	// Prefer an already-arrived response when both it and streamDone are ready;
+	// otherwise select could randomly turn an answered call into a failure.
 	select {
 	case response := <-responseCh:
 		return response, nil
-	case err := <-c.streamErr:
-		return nil, fmt.Errorf("mcp sse stream: %w", err)
+	default:
+	}
+	select {
+	case response := <-responseCh:
+		return response, nil
+	case <-c.streamDone:
+		return nil, c.streamClosedErr()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// streamClosedErr preserves the reader's sticky cause after the stream ends.
+func (c *Client) streamClosedErr() error {
+	if err := c.streamErrValue(); err != nil {
+		return fmt.Errorf("mcp sse stream: %w", err)
+	}
+	return fmt.Errorf("mcp sse stream closed")
 }
 
 // parseSSE reads an SSE stream and returns the first data frame that is a JSON-RPC

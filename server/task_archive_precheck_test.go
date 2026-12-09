@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -66,12 +67,36 @@ func TestPrecheckArchiveTreeLockedFile(t *testing.T) {
 	}
 }
 
-// TestPrecheckArchiveTreeSymlink 符号链接应被标记。
-func TestPrecheckArchiveTreeSymlink(t *testing.T) {
-	if os.Getenv("GOOS") == "windows" {
-		// Windows 上创建符号链接需要特权，跳过
-		t.Skip("Windows 创建 symlink 需要管理员权限或开发者模式")
+// TestPrecheckArchiveTreeNonWindowsSkipsReservedNames 钉住保留名判据只在 Windows 上生效。
+//
+// Linux（VPS 部署）上 con / aux / nul 就是普通文件名，rename 完全没问题；套 Windows 语义
+// 会让归档被误判成阻塞、作业标 failed，提示还让用户去 Git Bash 里 rm。
+// 这里显式传 goos 而不是靠运行平台，Windows 开发机上也测得到这条平台门。
+func TestPrecheckArchiveTreeNonWindowsSkipsReservedNames(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"con", "aux", "nul", "com1", "lpt9", "nul.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
+	if issues := precheckArchiveTreeFor(dir, "linux"); len(issues) != 0 {
+		t.Fatalf("非 Windows 平台上保留名不该阻塞归档，实际: %v", issues)
+	}
+	// 判据本身没被削掉：同一棵树按 Windows 判则照样报保留名。
+	issues := precheckArchiveTreeFor(dir, "windows")
+	if len(issues) == 0 {
+		t.Fatal("按 Windows 判则同一棵目录树必须报保留名")
+	}
+	for _, it := range issues {
+		if it.Kind != "reserved-name" {
+			t.Fatalf("Windows 判则下只应报 reserved-name，实际: %v", issues)
+		}
+	}
+}
+
+// TestPrecheckArchiveTreeSymlink 符号链接不阻塞归档：打包那一步本来就会跳过非普通文件，
+// 预检整包拒绝只会让归档白白失败（而且提示文案与打包行为自相矛盾）。
+func TestPrecheckArchiveTreeSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "real.txt")
 	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
@@ -82,15 +107,8 @@ func TestPrecheckArchiveTreeSymlink(t *testing.T) {
 		t.Skip("无法创建 symlink:", err)
 	}
 
-	issues := precheckArchiveTree(dir)
-	found := false
-	for _, it := range issues {
-		if it.Kind == "symlink" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("应检测到 symlink，实际: %v", issues)
+	if issues := precheckArchiveTree(dir); len(issues) != 0 {
+		t.Fatalf("符号链接不该阻塞归档（打包会跳过它），实际: %v", issues)
 	}
 }
 
@@ -124,9 +142,17 @@ func TestFormatArchivePrecheckError(t *testing.T) {
 	}
 }
 
-// TestStageTaskArchiveFilesBlocksOnReservedName 端到端：含 nul 的任务目录
-// 必须在预检阶段就被拒绝，且错误信息点明是保留名。
+// TestStageTaskArchiveFilesBlocksOnReservedName 是 Windows 专有的端到端用例：含 nul 的
+// 任务目录必须在预检阶段就被拒绝，且错误信息点明是保留名。
+//
+// 保留名判据本身已限定在 goos == "windows"（task_archive_precheck.go），Linux 上 nul 就是
+// 普通文件、stage 正常成功——这条断言在 Linux 上等于把新行为判成回归（VPS / CI 上 ./server
+// 整包会因此红），所以非 Windows 平台直接跳过。Linux 侧的正向用例见
+// task_archive_precheck_unix_test.go（//go:build !windows）。
 func TestStageTaskArchiveFilesBlocksOnReservedName(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("保留设备名只在 Windows 上阻塞归档；Linux 的正向用例在 task_archive_precheck_unix_test.go")
+	}
 	dataDir := t.TempDir()
 	const taskID = "42"
 

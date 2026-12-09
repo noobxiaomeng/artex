@@ -53,7 +53,18 @@ func parseFinding(n *db.Node) findingView {
 	}
 }
 
-var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
+// sevRank 是等级序:越小越严重。待评估(unassessed)与空等级必须排在四档之后,
+// 否则 map 未命中取 0,与 critical 同权、被排到全部高危之前。
+var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "unassessed": 4, "": 5}
+
+// severityRank 查等级序:表外取值（历史脏数据 'info'、拼错的 'unassessed '）一律排最后,
+// 绝不能像裸 map 查询那样取 0 而与 critical 同权。交付报告与导出共用这一份。
+func severityRank(sev string) int {
+	if r, ok := sevRank[sev]; ok {
+		return r
+	}
+	return 6
+}
 
 // Markdown renders the report.
 func Markdown(in Input) string {
@@ -88,7 +99,7 @@ func Markdown(in Input) string {
 		for _, n := range in.Findings {
 			fs = append(fs, parseFinding(n))
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			if f.CVSS4Score != nil && f.CVSS4Vector != "" {

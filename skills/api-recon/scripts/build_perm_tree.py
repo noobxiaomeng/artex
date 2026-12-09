@@ -38,21 +38,24 @@ DEFAULT_EXTRA_PARENT = {
 }
 
 
-def find_auth_file(jsdir):
-    best_fp, best_len = None, 0
-    for fp in glob.glob(os.path.join(jsdir, '*.js')):
+def find_auth_file(jsdir, route_map=None):
+    # A bundle often has more than one chunk mentioning userRouteAuth: an index
+    # chunk that only reads window.userRouteAuth[...] and the real module that
+    # assigns the object. Pick the first candidate whose assignment actually
+    # parses into entries, instead of trusting a MONITOR-anchored guess.
+    candidates = []
+    for fp in sorted(glob.glob(os.path.join(jsdir, '*.js'))):
         try:
             txt = open(fp, encoding='utf-8', errors='ignore').read()
         except Exception:
             continue
-        if 'userRouteAuth' not in txt:
-            continue
-        m = re.search(r'userRouteAuth=\{MONITOR:', txt)
-        if m and len(txt) > best_len:
-            best_fp, best_len = fp, len(m.group(0))
-        elif 'userRouteAuth' in txt and best_fp is None:
-            best_fp = fp
-    return best_fp
+        if 'userRouteAuth' in txt:
+            candidates.append((fp, txt))
+    for fp, txt in candidates:
+        _, entries = parse_user_route_auth(txt, route_map or {})
+        if entries:
+            return fp
+    return candidates[0][0] if candidates else None
 
 
 def parse_aliases(chunk):
@@ -68,22 +71,31 @@ def resolve_ref(token, aliases, route_map):
         return json.loads(token)
     if token in aliases:
         key = aliases[token]
-        return route_map.get(key, {}).get('link', key)
+        entry = route_map.get(key)
+        if entry and entry.get('link'):
+            return entry['link']
+        # 别名解析到了 KEY，但 route_map 里没有它的 link：绝不能把裸 KEY 当 path 返回，
+        # 否则 userRouteAuth.json 里会出现 "MONITOR" 这种根本不是 URL 的值。告警并留空。
+        print(f'[!] resolve_ref: alias {token} -> {key} 在 route_map 里没有 link，url 置空')
+        return ''
     return token
 
 
 def parse_user_route_auth(txt, route_map):
-    m = re.search(r'(?:t\.)?userRouteAuth=(\{MONITOR:.*?\})\},', txt, re.S)
+    # One tolerant pattern for the whole object: the assignment may or may not be
+    # prefixed with t., may put spaces around '=', may start with any key (not only
+    # MONITOR), and may be closed by }}, / }}; / }} at EOF / }}}. Whitespace is
+    # also tolerated after the key colon and after url: (unminified
+    # `{MONITOR: {url: "/m"}}` used to parse to zero entries). There is no
+    # terminator assertion at all (the old lookahead (?=[,;]|$) neither compiles
+    # under Go's regexp nor tolerates a blank line / next statement after }}).
+    # The lazy .*? stops at the first }} — the object is only one level deep.
+    # The old MONITOR-anchored pattern plus its broken fallback (unbalanced parens
+    # → re.error) used to abort the whole run on every other shape.
+    m = re.search(r'(?:t\.)?userRouteAuth\s*=\s*(\{\s*[A-Z_0-9]+\s*:\s*\{\s*url\s*:\s*.*?\}\s*\})', txt, re.S)
     if not m:
-        m = re.search(r'userRouteAuth=(\{[A-Z_0-9]+:\{url:', txt)
-        if not m:
-            return None, {}
-        # greedy fallback — trim at next webpack module
-        body = m.group(1)
-        end = body.rfind('}')
-        obj_src = body[: end + 1] if end > 0 else body
-    else:
-        obj_src = m.group(1)
+        return None, {}
+    obj_src = m.group(1)
 
     chunk_start = txt.find('userRouteAuth')
     chunk = txt[chunk_start:chunk_start + 35000]
@@ -91,7 +103,7 @@ def parse_user_route_auth(txt, route_map):
 
     entries = {}
     for em in re.finditer(
-        r'([A-Z_0-9]+):\{url:([^,}]+)(?:,control:(\[.*?\]|[^,}]+))?\}', obj_src
+        r'([A-Z_0-9]+)\s*:\s*\{\s*url\s*:\s*([^,}]+?)\s*(?:,\s*control\s*:\s*(\[.*?\]|[^,}]+?)\s*)?\}', obj_src
     ):
         key = em.group(1)
         url = resolve_ref(em.group(2).strip(), aliases, route_map)
@@ -164,7 +176,7 @@ def main():
     else:
         route_map = json.load(open(route_map_path, encoding='utf-8'))
 
-    auth_fp = find_auth_file(args.jsdir)
+    auth_fp = find_auth_file(args.jsdir, route_map)
     if not auth_fp:
         print('[!] userRouteAuth module not found in js/')
         sys.exit(1)

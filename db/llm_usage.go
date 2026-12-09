@@ -48,12 +48,11 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_intent ON llm_usage(intent_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts DESC);
 `
 
-// llmUsageSchemaMigrate widens databases that predate the intent_id column
-// (added with the metrics foundation). Idempotent, safe to run every start;
-// guarded on table existence so it is a no-op before EnsureLLMUsageTable
-// creates llm_usage (CREATE INDEX has no IF EXISTS for missing tables).
+// llmUsageSchemaMigrate widens databases that predate the intent_id column.
+// Guarded on table existence so it is a no-op before EnsureLLMUsageTable creates it.
 const llmUsageSchemaMigrate = `
 DO $$
 BEGIN

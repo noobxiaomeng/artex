@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/llmhttp"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
+	"gopkg.in/yaml.v3"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -80,6 +81,32 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 }
 
 func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+
+// maxJSONBody caps the JSON body of the small control-plane handlers (mkdir, triggers,
+// auth). Without a cap a caller can make the process buffer an arbitrarily large
+// object before decoding rejects it.
+const maxJSONBody = 64 << 10 // 64 KiB
+
+// decodeLimit is decode with a request-body cap: bodies over max are cut off by
+// http.MaxBytesReader before the whole payload is buffered. Pair it with
+// writeDecodeErr so an over-cap body surfaces as 413, not a generic 400.
+func decodeLimit(w http.ResponseWriter, r *http.Request, v any, max int64) error {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, max)
+	}
+	return json.NewDecoder(r.Body).Decode(v)
+}
+
+// writeDecodeErr turns a decode error into the right HTTP status: 413 when the body
+// hit decodeLimit's cap, 400 for malformed JSON.
+func writeDecodeErr(w http.ResponseWriter, err error) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "请求体超过上限")
+		return
+	}
+	writeErr(w, 400, err.Error())
+}
 
 // ---------- tasks (delete) ----------
 
@@ -483,6 +510,9 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// 注：本接口同时承载提示词/模型绑定等编辑数据。下面技能可见性读失败时返回 500 会让整个
+	// 编辑器暂不可用（含提示词编辑）——这是刻意的取舍：宁可短暂不可用，也不能把「读不到 →
+	// 空列表」返回给前端，否则用户一勾选就整表 PUT 回去，把该 agent 的可见性删光。
 	cur, _ := pg.CurrentPrompt(a.ID)
 	vars, _ := pg.PromptVars(a.ID)
 	vars = withGlobalVars(vars)
@@ -490,10 +520,26 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if vers == nil {
 		vers = []db.PromptVersion{}
 	}
-	mcp, _ := pg.AgentVisible(a.ID, "mcp")
-	sk, _ := pg.AgentSkillNames(a.ID)
-	if sk == nil {
-		sk = []string{}
+	mcp, err := pg.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		writeErr(w, 500, "读取 MCP 可见性失败："+err.Error())
+		return
+	}
+	sk, err := pg.AgentSkillNames(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取技能可见性失败："+err.Error())
+		return
+	}
+	// 读侧过滤已删 skill 的幽灵行：库里残留的可见性行指向不存在的目录，装配时加载不到，
+	// 不该在「技能可见性」界面显示（见 filterAssemblableSkills）。读盘失败即报错（fail-closed），
+	// 不能让「读不到 → 空列表 → 编辑器整表替换」把该 agent 的可见性删光。
+	sk, err = s.filterAssemblableSkills(sk)
+	if err != nil {
+		// 读登记表失败是可重试的临时故障，与「agent 不存在」不是一回事：带上稳定错误码，
+		// 前端据此显示「技能登记表读取失败，请稍后重试」而不是「未找到 Agent」。原因进日志。
+		log.Printf("[agents] 读取技能登记表失败（%s）：%v", a.Key, err)
+		writeErrCode(w, 500, errCodeRegistryUnavailable, "读取技能登记表失败："+err.Error())
+		return
 	}
 	// 可选 LLM 配置列表(id/name/model/是否默认),供前端渲染 "默认模型" 下拉;当前绑定见 agent.llm_profile_id。
 	profs, _ := pg.ListProfiles()
@@ -721,10 +767,23 @@ func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mcp, _ := pg.AgentVisible(a.ID, "mcp")
-	sk, _ := pg.AgentSkillNames(a.ID)
-	if sk == nil {
-		sk = []string{}
+	mcp, err := pg.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		writeErr(w, 500, "读取 MCP 可见性失败："+err.Error())
+		return
+	}
+	sk, err := pg.AgentSkillNames(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取技能可见性失败："+err.Error())
+		return
+	}
+	// 读侧过滤已删 skill 的幽灵行；读盘失败即报错（fail-closed），避免「空列表 → 整表替换」删光。
+	sk, err = s.filterAssemblableSkills(sk)
+	if err != nil {
+		// 与 pgGetAgent 同一份契约：读登记表失败带 registry_unavailable，前端可区分、可重试。
+		log.Printf("[agents] 读取技能登记表失败（%s/visibility）：%v", a.Key, err)
+		writeErrCode(w, 500, errCodeRegistryUnavailable, "读取技能登记表失败："+err.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]any{"mcp": mcp, "skill": sk})
 }
@@ -840,9 +899,22 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	// orchestration/platform tools (auto agent) — default-bind to "auto".
+	// orchestration tools use per-tool default bindings (auto / auto+mainagent / reporter).
+	for _, t := range s.orchestrationTools() {
+		if t.Name() != key {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, defaultOrchestrationToolBindings(t.Name())); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	// platform tools (auto agent) — default-bind to "auto".
 	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
+	for _, t := range s.platformTools() {
 		if t.Name() != key {
 			continue
 		}
@@ -873,6 +945,18 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 
 // ---------- mcp ----------
 
+// mcpArgsForDisplay masks proxy credentials in an MCP's args for an API
+// response. The stored args hold the REAL proxy (agents and the browser have to
+// authenticate with it — see Manager.ProxyAddr), but the MCP page renders args
+// verbatim, so returning them unchanged would hand the password to the UI.
+func mcpArgsForDisplay(raw json.RawMessage) json.RawMessage {
+	args := decodeStrSlice(raw)
+	for i, a := range args {
+		args[i] = maskSecrets(a)
+	}
+	return encodeJSON(args)
+}
+
 func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -886,7 +970,55 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	if ms == nil {
 		ms = []*db.MCPServer{}
 	}
+	// Mask proxy credentials: args are persisted with the real proxy so the
+	// browser can authenticate, but this response is rendered as-is by the UI.
+	for _, srv := range ms {
+		srv.Args = mcpArgsForDisplay(srv.Args)
+	}
 	writeJSON(w, 200, map[string]any{"servers": ms})
+}
+
+// restoreMaskedMCPArgs replaces a masked proxy placeholder in a submitted MCP's
+// args with the value actually stored, so saving the MCP form does not overwrite
+// a real password with "***". The match is by masked VALUE (a stored arg whose
+// maskSecrets form equals the submitted one), not by position: the page re-joins
+// args into one string and splits on whitespace, and the sync adds flags, so
+// positions are not stable.
+func restoreMaskedMCPArgs(pg *db.DB, submitted *db.MCPServer) json.RawMessage {
+	args := decodeStrSlice(submitted.Args)
+	masked := false
+	for _, a := range args {
+		if strings.Contains(a, "://***@") {
+			masked = true
+			break
+		}
+	}
+	if !masked || submitted.Name == "" {
+		return submitted.Args
+	}
+	stored, err := pg.ListMCP()
+	if err != nil {
+		return submitted.Args
+	}
+	for _, srv := range stored {
+		if srv.Name != submitted.Name {
+			continue
+		}
+		have := decodeStrSlice(srv.Args)
+		for i, a := range args {
+			if !strings.Contains(a, "://***@") {
+				continue
+			}
+			for _, h := range have {
+				if maskSecrets(h) == a {
+					args[i] = h
+					break
+				}
+			}
+		}
+		break
+	}
+	return encodeJSON(args)
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
@@ -899,6 +1031,11 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// The list endpoint masks proxy credentials, and the page submits what it was
+	// shown. Writing "://***@" back would replace the real password with the
+	// placeholder, so restore the stored value whenever the submitted args carry a
+	// masked proxy. Only the browser MCP ever holds one (syncBrowserMCPProxy).
+	m.Args = restoreMaskedMCPArgs(pg, &m)
 	isNew := m.ID == 0
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
@@ -907,7 +1044,8 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 配置已变更 → 让池里的旧连接失效，下次装配按新配置重连。
 	// 不这样做的话，进程池会一直用着旧 command/args/env（比如换了 Key 还在用旧凭据）。
-	InvalidateMCPPool(m.Name)
+	// 按 id 失效：改名后条目里的旧 name 与库里当前名对不上，按名失效摘不掉。
+	InvalidateMCPPoolByID(id)
 	// On initial add, auto-discover + cache the tool list so the UI shows it right
 	// away (bounded so a slow/broken server can't hang the request). Skipped on
 	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
@@ -929,14 +1067,8 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	id, _ := pathInt(r, "id")
 	// 先从池里摘掉对应的连接，再删库；否则池会一直留着已删除 server 的进程。
-	if all, lerr := pg.ListMCP(); lerr == nil {
-		for _, m := range all {
-			if m.ID == id {
-				InvalidateMCPPool(m.Name)
-				break
-			}
-		}
-	}
+	// 按 id 摘：改名之后条目里的旧 name 与库里当前名对不上，按名摘不掉。
+	InvalidateMCPPoolByID(id)
 	if err := pg.DeleteMCP(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1134,6 +1266,14 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "description is required")
 		return
 	}
+	for field, val := range map[string]string{
+		"description": body.Description, "license": body.License, "compatibility": body.Compatibility,
+	} {
+		if err := validSkillFrontmatterText(val); err != nil {
+			writeErr(w, 400, field+" "+err.Error())
+			return
+		}
+	}
 	skillPath := filepath.Join(s.skillDir, body.Name)
 	if _, err := os.Stat(skillPath); err == nil {
 		writeErr(w, 409, "skill already exists")
@@ -1147,20 +1287,33 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	//   YAML frontmatter: name (required), description (required),
 	//                     license, compatibility (optional)
 	//   Markdown body:    step-by-step instructions
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	fmt.Fprintf(&sb, "name: %s\n", body.Name)
-	fmt.Fprintf(&sb, "description: %s\n", body.Description)
+	//
+	// frontmatter 走 YAML 编码器而不是 %s 裸拼：description 里的 ": "、" #"、换行
+	// 或 YAML 指示符会让写出来的文件解析失败（技能描述与 mcps 声明静默失效），换行
+	// 还能注入伪造的 mcps: 行（审计 go-server-6-k7 / go-server-9-k1）。
+	fields := []skillFrontmatterField{
+		{Key: "name", Value: body.Name},
+		{Key: "description", Value: body.Description},
+	}
 	if body.License != "" {
-		fmt.Fprintf(&sb, "license: %s\n", body.License)
+		fields = append(fields, skillFrontmatterField{Key: "license", Value: body.License})
 	}
 	if body.Compatibility != "" {
-		fmt.Fprintf(&sb, "compatibility: %s\n", body.Compatibility)
+		fields = append(fields, skillFrontmatterField{Key: "compatibility", Value: body.Compatibility})
 	}
 	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
 	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
-		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(mcps, ", "))
+		fields = append(fields, skillFrontmatterField{Key: "mcps", Value: strings.Join(mcps, ", ")})
 	}
+	front, err := renderSkillFrontmatter(fields)
+	if err != nil {
+		_ = os.RemoveAll(skillPath)
+		writeErr(w, 500, err.Error())
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	sb.WriteString(front)
 	sb.WriteString("---\n")
 	if strings.TrimSpace(body.Instructions) != "" {
 		sb.WriteString(body.Instructions)
@@ -1220,6 +1373,11 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 // rewriteSkillFrontmatter parses the SKILL.md YAML frontmatter and replaces the
 // fields given as non-nil pointers. The instruction body (after the closing ---) is
 // preserved verbatim. Returns an error if the file has no recognisable frontmatter.
+//
+// 改写走 yaml.Node（而不是「按行拆 key: value 再 %s 拼回去」）：旧写法一遇到块标量
+// （`description: |` 的多行值）就会把续行当成独立行，回写后 YAML 结构被破坏；而且
+// 值里的 ": " / 换行会被原样拼进去，能注入伪造的 `mcps:` 行（审计 go-server-6-k7 /
+// go-server-9-k1）。改成解析成节点 → SetString 回写 → 重新序列化。
 func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, license, compatibility *string) ([]byte, error) {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
@@ -1235,57 +1393,49 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	if fmEnd < 0 {
 		return nil, fmt.Errorf("SKILL.md frontmatter is not closed")
 	}
-	// Collect existing key → value from frontmatter (preserve unknown keys)
-	type kv struct{ k, v string }
-	var pairs []kv
-	for _, l := range lines[1:fmEnd] {
-		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
-		} else if strings.TrimSpace(l) != "" {
-			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
-		}
+	head := strings.Join(lines[1:fmEnd], "\n")
+	root, err := yamlMappingRoot(head)
+	if err != nil {
+		return nil, fmt.Errorf("SKILL.md frontmatter %v", err)
 	}
-	// Apply updates (nil pointer = no change)
-	applyStr := func(key string, val *string) {
+
+	applyStr := func(key string, val *string) error {
 		if val == nil {
-			return
+			return nil
 		}
-		for i, p := range pairs {
-			if p.k == key {
-				pairs[i].v = strings.TrimSpace(*val)
-				return
-			}
+		v := strings.TrimSpace(*val)
+		if err := validSkillFrontmatterText(v); err != nil {
+			return fmt.Errorf("%s %s", key, err.Error())
 		}
-		pairs = append(pairs, kv{key, strings.TrimSpace(*val)})
+		setFrontmatterString(root, key, v)
+		return nil
 	}
-	applyStr("description", description)
-	applyStr("license", license)
-	applyStr("compatibility", compatibility)
+	for _, f := range []struct {
+		key string
+		val *string
+	}{
+		{"description", description},
+		{"license", license},
+		{"compatibility", compatibility},
+	} {
+		if err := applyStr(f.key, f.val); err != nil {
+			return nil, err
+		}
+	}
 	if mcps != nil {
 		cleaned := cleanStrs(*mcps)
-		// Remove existing mcps line
-		filtered := pairs[:0]
-		for _, p := range pairs {
-			if p.k != "mcps" {
-				filtered = append(filtered, p)
-			}
-		}
-		pairs = filtered
+		removeFrontmatterKey(root, "mcps")
 		if len(cleaned) > 0 {
-			pairs = append(pairs, kv{"mcps", strings.Join(cleaned, ", ")})
+			setFrontmatterString(root, "mcps", strings.Join(cleaned, ", "))
 		}
 	}
-	// Reconstruct
+	out, err := yaml.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("序列化 SKILL.md frontmatter 失败: %w", err)
+	}
 	var sb strings.Builder
 	sb.WriteString("---\n")
-	for _, p := range pairs {
-		if p.k == "" {
-			sb.WriteString(p.v)
-		} else {
-			fmt.Fprintf(&sb, "%s: %s", p.k, p.v)
-		}
-		sb.WriteByte('\n')
-	}
+	sb.Write(out)
 	sb.WriteString("---\n")
 	// Body (lines after closing ---)
 	if fmEnd+1 < len(lines) {
@@ -1521,6 +1671,11 @@ func readZipEntry(f *zip.File) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rc, maxSkillFileBytes))
 }
 
+// removeSkillDir is the filesystem step of a skill delete. It is a var so tests can
+// force the failure branch (a held-open file is the only way to make RemoveAll fail
+// on Windows, which is not portable to CI).
+var removeSkillDir = os.RemoveAll
+
 func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1531,11 +1686,15 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	if err := pg.DeleteSkillVisibility(name); err != nil {
+	// 先删目录，成功后再清可见性行：反过来时 RemoveAll 失败会留下「目录还在、所有
+	// agent 都装配不到该 skill」的不一致状态（组装按目录存在与否过滤，行却已经没了）。
+	// 顺序换成这样后，残留的孤儿可见性行无害——装配按目录过滤，界面也按目录枚举。
+	if err := removeSkillDir(filepath.Join(s.skillDir, name)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.RemoveAll(filepath.Join(s.skillDir, name)); err != nil {
+	if err := pg.DeleteSkillVisibility(name); err != nil {
+		// 目录已经删掉了，这里失败只会留下孤儿行；如实报错，让用户重试。
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1707,6 +1866,14 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullPath := filepath.Join(skillPath, file)
+	// 覆盖 SKILL.md 时与 update_skill_file 同一判据（同一个文件两个入口不能两种规则）：
+	// 写坏的 frontmatter 会让 norma 整块丢字段（审计 go-server-6-k7）。
+	if isSkillMainFile(file) {
+		if err := validateSkillFrontmatterText(body.Content); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
@@ -1773,6 +1940,101 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- skill visibility ----------
+
+// assemblableSkillDirs 返回当前磁盘上能装配出来的 skill 目录名集合（skill.LoadDir 按
+// 目录名登记，装配时以 filepath.Base(Dir) 匹配 agent_skill_visibility.skill_name）。
+// 删掉 skill 目录后，库里残留的可见性行指向不存在的目录——读侧据此过滤掉这些幽灵行，
+// 不去删库里的行（删库要运维在停机时做）。
+//
+// 读盘失败返回 error（fail-closed）：编辑器把读到的列表灌进 state，用户勾选任意技能时
+// 会把整份列表 PUT 回去，SetAgentSkillVisibility 先 DELETE 全部行再重插。若读盘失败时
+// 静默返回空集，一次权限/目录异常就会经「空列表 → 整表替换」把该 agent 的可见性整批删掉
+// 且无提示。与 server/profile_path_source.go 的 fail-closed 同口径。
+//
+// 注意 skill.LoadDir 对「SKILL.md 存在但读失败」（共享冲突、杀软占用、fsUploadSkill 的
+// 原子替换窗口、VPS 上 sync-skills.sh 挪目录）是**静默 continue**（.custom/norma/skill/
+// skill.go:252-255），该 skill 不进 Registry。所以这里额外扫一遍目录，凡「目录里有
+// SKILL.md、却没能进 Registry」的再单独判一次，区分两种成因：
+//
+//  1. 同名被覆盖：目录 frontmatter 的名字与正主相同，skill.LoadDir 按名字登记时后到者
+//     覆盖（.custom/norma/skill/skill.go:75-80）。合法/系统自造的残留目录都落进这条——
+//     手工/脚本留的同名备份（如 ddddocr.before-20261204）、fsUploadSkill 覆盖安装后
+//     RemoveAll 失败残留的 .trash-<name>-<ts>（server_mgmt.go 建、只 log 删）。单独
+//     LoadDir 该目录能装载出名字、且该名字已在根 Registry 里，说明该 skill 仍装配得出来，
+//     不是读失败——放行（并把该目录名也记为可装配，避免同名正主的可见性行被读侧过滤后
+//     于用户保存时静默删除）。若把这类目录也 fail-closed，技能根目录里只要残留一个带
+//     SKILL.md 的备份/.trash 目录，所有挂了技能可见性的 agent 详情接口就全 500。
+//  2. 真读失败：单独 LoadDir 也装载不出名字。按 fail-closed 报错，避免一次瞬时读失败 +
+//     用户勾选就把该 skill 的可见性永久删掉。
+func (s *Server) assemblableSkillDirs() (map[string]bool, error) {
+	dirs := map[string]bool{}
+	reg, err := skill.LoadDir(s.skillDir)
+	if err != nil {
+		return nil, err
+	}
+	if reg != nil {
+		for _, sk := range reg.List() {
+			if sk.Dir != "" {
+				dirs[filepath.Base(sk.Dir)] = true
+			}
+		}
+	}
+	// 交叉核对：有 SKILL.md 却没进 Registry 的目录，单独判一次——同名被覆盖则放行，
+	// 真读失败才 fail-closed（判据见上面的注释）。
+	entries, err := os.ReadDir(s.skillDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		mdPath := filepath.Join(s.skillDir, e.Name(), "SKILL.md")
+		if _, statErr := os.Stat(mdPath); statErr != nil {
+			continue // 没有 SKILL.md 的目录本就不算 skill
+		}
+		if dirs[e.Name()] {
+			continue // 已进根 Registry（正常可装配）
+		}
+		// 单独装载该目录：能装载出名字、且该名字已在根 Registry 里 = 同名被覆盖（正主
+		// 或本目录的可见性行仍对应得到该 skill），不是读失败，放行。
+		if sub, subErr := skill.LoadDir(filepath.Join(s.skillDir, e.Name())); reg != nil && subErr == nil && sub != nil {
+			shadowed := false
+			for _, sk := range sub.List() {
+				if _, ok := reg.Get(sk.Name); ok {
+					shadowed = true
+					dirs[e.Name()] = true
+					break
+				}
+			}
+			if shadowed {
+				continue
+			}
+		}
+		return nil, fmt.Errorf("skill %q 的 SKILL.md 存在但读取失败（未进入登记表），按 fail-closed 拒绝返回可见性列表", e.Name())
+	}
+	return dirs, nil
+}
+
+// filterAssemblableSkills 只保留当前能装配出来的 skill 名（读侧过滤幽灵行）。
+// 只有确实有名字要过滤时才读盘并可能报错：没有名字时返回空列表即可（PUT 空列表不会删
+// 任何行——库里本来就没有该 agent 的行），避免空 agent 因一次无关的读盘失败被打成 500。
+func (s *Server) filterAssemblableSkills(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return []string{}, nil
+	}
+	dirs, err := s.assemblableSkillDirs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if dirs[n] {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
 
 func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -1884,7 +2146,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
-	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
+	// 用得上——anthropic、openai-responses 与 gemini 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
@@ -1892,6 +2154,15 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
+	proxy, err := s.resolveProfileProxy(p.Proxy, nil)
+	if p.ID != 0 {
+		proxy, err = s.resolveProfileProxyForSave(p.Proxy, p.ID)
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p.Proxy = proxy
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		if errors.Is(err, db.ErrJevProfileJudgeOnly) {
@@ -2059,12 +2330,13 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
-// Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
-// the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
+// Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models), and
+// Gemini-format (GET /{version}/models); for Anthropic-compatible third parties
+// (e.g. DeepSeek) whose model list lives only on the OpenAI path, it falls back
+// to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "anthropic" | "openai-responses" | "gemini" | "jev"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -2087,15 +2359,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	proxy, err := s.resolveProfileProxy(req.Proxy, req.ProfileID)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
 	if provider == "jev" {
-		baseURL, proxy := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Proxy)
+		baseURL := strings.TrimSpace(req.BaseURL)
 		if req.ProfileID != nil {
 			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 				if baseURL == "" {
 					baseURL = p.BaseURL
-				}
-				if proxy == "" {
-					proxy = p.Proxy
 				}
 			}
 		}
@@ -2129,6 +2404,11 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		h.Set("anthropic-version", "2023-06-01")
 		return h
 	}
+	geminiHdr := func() http.Header {
+		h := http.Header{}
+		h.Set("x-goog-api-key", apiKey)
+		return h
+	}
 
 	var candidates []candidate
 	switch provider {
@@ -2140,6 +2420,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	case "gemini":
+		b := agent.GeminiBaseWithVersion(baseURL)
+		candidates = append(candidates, candidate{b + "/models?pageSize=1000", geminiHdr()})
 	default: // anthropic
 		if baseURL == "" {
 			baseURL = "https://api.anthropic.com"
@@ -2157,7 +2440,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build HTTP client with the same profile proxy semantics as LLM calls.
-	client, err := llmhttp.NewClient(req.Proxy)
+	client, err := llmhttp.NewClient(proxy)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -2185,20 +2468,36 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
+		// OpenAI and Anthropic return {"data": [{"id": "..."},...]};
+		// Gemini returns {"models": [{"name": "models/...", "supportedGenerationMethods": [...]}, ...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
 			} `json:"data"`
+			Models []struct {
+				Name                       string   `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			lastErr = "解析响应失败: " + err.Error()
 			continue
 		}
-		models := make([]string, 0, len(parsed.Data))
+		models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
 		for _, m := range parsed.Data {
 			if m.ID != "" {
 				models = append(models, m.ID)
+			}
+		}
+		if len(models) == 0 && len(parsed.Models) > 0 {
+			for _, m := range parsed.Models {
+				if len(m.SupportedGenerationMethods) > 0 && !containsString(m.SupportedGenerationMethods, "generateContent") {
+					continue
+				}
+				id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+				if id != "" {
+					models = append(models, id)
+				}
 			}
 		}
 		if len(models) > 0 {
@@ -2215,6 +2514,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		lastErr = "未获取到模型列表"
 	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }
 
 // --- prompt template helpers (Go text/template + catalog 白名单) ---

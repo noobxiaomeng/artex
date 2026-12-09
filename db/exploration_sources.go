@@ -267,6 +267,44 @@ func (s *ExplorationStore) ActivityListWithSources(nodeID, sinceID int64, limit 
 	return []Activity{}, sinceID, nil
 }
 
+// ActivityFinalOutputWithSources is the source-aware equivalent of
+// ActivityFinalOutput, used by get_worker_output and the planner trigger text: it
+// reads the work's terminal conclusion newest-first instead of scanning a fixed
+// head window. Inherited hits are only served while the source intent is terminal.
+func (s *ExplorationStore) ActivityFinalOutputWithSources(nodeID int64) (*Activity, bool, error) {
+	node, err := s.GetNode(nodeID)
+	if err != nil {
+		return nil, false, err
+	}
+	if node != nil {
+		act, err := s.ActivityFinalOutput(nodeID)
+		return act, false, err
+	}
+	sources, err := s.DirectSourceStores()
+	if err != nil {
+		return nil, false, err
+	}
+	for _, source := range sources {
+		node, err = source.Store.GetNode(nodeID)
+		if err != nil {
+			return nil, false, err
+		}
+		if node == nil || node.Kind != KindIntent {
+			continue
+		}
+		act, err := source.Store.ActivityFinalOutputForTerminalIntent(nodeID)
+		if err != nil {
+			return nil, false, err
+		}
+		if act != nil {
+			act.Inherited = true
+			act.SourceTaskID = source.Task.TaskID
+		}
+		return act, true, nil
+	}
+	return nil, false, nil
+}
+
 // ActivityDetailWithSources keeps the legacy local-task lookup (including local
 // thinking rows), while inherited details are restricted to terminal worker
 // intents. Source planner/main rows have no node id and must never become part of

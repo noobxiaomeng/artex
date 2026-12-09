@@ -130,8 +130,8 @@ func (e *Engine) clockCtxReason(base context.Context, t *Task, final bool, reaso
 
 // ---------- 协调器 ----------
 
-// needsSettleCoordinator：开了无成果止损、且检查点还没做（或已判定该停但收尾没做完）的任务，或者
-// 空转 / 预算已判定该停、收尾没做完的任务，需要协调器盯着。没有绝对超时的任务也只在这些情况下起协调器。
+// needsSettleCoordinator covers absolute timeouts, one-shot no-result
+// checkpoints, and idle/budget decisions whose settling was interrupted.
 func needsSettleCoordinator(t *Task) bool {
 	state := t.lifecycleSnapshot()
 	if (state.StopReason == db.StopReasonIdle || state.StopReason == db.StopReasonBudget) && !isTerminalStatus(state.Status) {
@@ -152,8 +152,7 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 		e.deleteMu.RUnlock()
 		return
 	}
-	// 标记带一个令牌：协程退出时只摘掉自己那一个。终态任务可能在这条协程返回的路上被复活，
-	// 复活那一侧会另起协调器；不带令牌的话这里的清理会把新起的那一个摘掉。
+	// 标记带一个令牌：协程退出时只摘掉自己那一个；复活后会另起协调器。
 	token := new(int)
 	if _, loaded := e.coordStarted.LoadOrStore(t.ID, token); loaded {
 		e.deleteMu.RUnlock()
@@ -171,8 +170,8 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	})
 }
 
-// deadlineCoordinator 同时盯两件事：绝对截止时间（墙钟，暂停期间照走）和一次性的
-// 「实际运行时长」检查点（无成果止损；暂停、排队、计划窗口外不计时）。
+// deadlineCoordinator watches both the absolute deadline and the one-shot active
+// runtime checkpoint. Only the absolute deadline keeps counting through pauses.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	timeWarned := false // 时限用掉 80% 的提醒，每个协调器只留一条
 	for {
@@ -186,7 +185,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			return
 		}
 		if state.StopReason == db.StopReasonIdle || state.StopReason == db.StopReasonBudget {
-			// 空转 / 预算判定已落库、收尾没做完（规划轮刚判定，或被重启打断）：协调器把收尾做完。
+			// 空转 / 预算判定已落库、收尾没做完：协调器把收尾做完。
 			e.settleTask(ctx, t, state.StopReason)
 			return
 		}
@@ -205,7 +204,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			}
 			nap = min(nap, remaining)
 		} else if t.TimeoutSeconds > 0 {
-			nap = deadlinePollInterval // 截止时间还没盖戳（任务没有真正跑起来）
+			nap = deadlinePollInterval
 		}
 		if t.NoResultSeconds > 0 && state.NoResultCheckedAt == 0 {
 			remaining := noResultRemaining(t.NoResultSeconds, state, time.Now().Unix())
@@ -213,7 +212,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 				stop, err := e.checkNoResultCheckpoint(t)
 				if err != nil {
 					log.Printf("[no-result] task %s 检查失败: %v", t.ID, err)
-					nap = deadlinePollInterval // 读库出错不能当成「零漏洞」
+					nap = deadlinePollInterval
 				} else if stop {
 					e.settleTask(ctx, t, db.StopReasonNoResult)
 					return
@@ -231,11 +230,10 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	}
 }
 
-// noResultCheckTimeout 是一次无成果检查点最多等多久（见 checkNoResultCheckpoint）。
 var noResultCheckTimeout = 5 * time.Second
 
-// checkNoResultCheckpoint 做一次性的无成果判定，与终态转换、复活串行化。一旦盖了检查戳，
-// 之后再来的漏洞不会推翻判定。
+// checkNoResultCheckpoint serializes the decision with terminal transitions and
+// revival. Once marked, later findings cannot reverse the decision.
 func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
 	e.m.taskStateMu.Lock()
 	defer e.m.taskStateMu.Unlock()
@@ -248,9 +246,7 @@ func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
 		return false, err
 	}
 	minimum := max(1, t.NoResultMinFindings)
-	// 计数与盖戳在同一个事务里做，并和漏洞写入共用一把锁：判定进行中落库的漏洞不会漏计。
-	// 这是在任务状态锁里做的，所以有上限：库卡住（别的写事务占着任务行锁）时到点就放手，下一轮再试，
-	// 不把整个管理器拖在锁上。放手的那一次其实可能已经提交——下一轮会把库里盖好的检查点带回来对齐。
+	// 计数与盖戳在同一事务里做，并和漏洞写入共用任务行锁。
 	ctx, cancel := context.WithTimeout(context.Background(), noResultCheckTimeout)
 	defer cancel()
 	check, err := e.m.pg.CheckNoResultCheckpoint(ctx, id, minimum, t.NoResultMinSeverity)
@@ -284,8 +280,7 @@ func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
 }
 
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
-// reason 为空表示到达绝对超时；db.StopReasonNoResult 表示无成果止损；db.StopReasonIdle 表示空转止损；
-// db.StopReasonBudget 表示预算结算（后三者终态同样落 timeout，但 stop_reason 记下原因，界面各自显示）。
+// reason 为空表示到达绝对超时；其余值记录无成果、空转或预算收尾原因。
 func (e *Engine) settleTask(ctx context.Context, t *Task, reason string) {
 	if !e.markSettling(t.ID) {
 		return
@@ -371,7 +366,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	fctx, profileErr := taskAgentContext(fctx, e.profileDB(), t, "planner", emit)
 	if profileErr != nil {
-		// 档位装载失败：终局判定这一轮不跑（不回退无档位跑），按「未达成」收尾。
+		// 档位装载失败：终局判定不降级到无档位运行。
 		e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
 			Summary: fmt.Sprintf("终局判定未启动：档位快照读不到（%v）", profileErr)})
 		return false

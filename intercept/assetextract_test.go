@@ -22,8 +22,8 @@ func TestExtractAssetCandidates(t *testing.T) {
 			wantDomain: []string{"test.edu"},
 		},
 		{
-			name:   "裸域名",
-			input:  `{"command":"dig axfr example.com"}`,
+			name:       "裸域名",
+			input:      `{"command":"dig axfr example.com"}`,
 			wantDomain: []string{"example.com"},
 		},
 		{

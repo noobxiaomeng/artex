@@ -141,6 +141,82 @@ func TestRepeaterTransportBlocksSensitiveDial(t *testing.T) {
 	}
 }
 
+// taintDefaultTransportWithTLSDialers installs a clone of http.DefaultTransport
+// whose TLS dialer hooks both fail loudly, so any transport that inherits one of
+// them instead of clearing it is visible. DialTLSContext matters most: net/http
+// gives it priority over DialTLS and skips DialContext entirely for non-proxied
+// HTTPS (net/http/transport.go:165, hasCustomTLSDialer :431-433).
+func taintDefaultTransportWithTLSDialers(t *testing.T) {
+	t.Helper()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Skip("DefaultTransport is not an *http.Transport")
+	}
+	tainted := base.Clone()
+	tainted.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("inherited DialTLSContext must not run")
+	}
+	//lint:ignore SA1019 an inherited DialTLS hook would bypass the guarded DialContext
+	tainted.DialTLS = func(string, string) (net.Conn, error) {
+		return nil, errors.New("inherited DialTLS must not run")
+	}
+	http.DefaultTransport = tainted
+	t.Cleanup(func() {
+		http.DefaultTransport = base
+		tainted.CloseIdleConnections()
+	})
+}
+
+// TestRepeaterTransportClearsDeprecatedTLSDialer guards the HTTPS half of the
+// sensitive-address check at field level: both inherited TLS dialer hooks must be
+// gone, otherwise the guarded DialContext installed for direct dials is dead for
+// https targets.
+func TestRepeaterTransportClearsDeprecatedTLSDialer(t *testing.T) {
+	taintDefaultTransportWithTLSDialers(t)
+
+	tr := (&Server{}).repeaterTransport(false, false).(*http.Transport)
+	defer tr.CloseIdleConnections()
+	if tr.DialTLSContext != nil {
+		t.Fatal("direct transport kept an inherited DialTLSContext")
+	}
+	//lint:ignore SA1019 asserting the deprecated hook was cleared is the point of this test
+	if tr.DialTLS != nil {
+		t.Fatal("direct transport kept an inherited DialTLS hook")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("direct transport has no guarded DialContext")
+	}
+}
+
+// TestRepeaterTransportBlocksSensitiveHTTPSDial asserts the same property at
+// behaviour level: with inherited TLS dialers in place, an HTTPS request to a
+// loopback server must still be refused by repeaterBlockSensitiveDial rather
+// than handled by the inherited hook.
+func TestRepeaterTransportBlocksSensitiveHTTPSDial(t *testing.T) {
+	t.Setenv(repeaterAllowLocalEnv, "")
+	taintDefaultTransportWithTLSDialers(t)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("loopback TLS handler should not be reached")
+	}))
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr := (&Server{}).repeaterTransport(false, true).(*http.Transport)
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	resp, err := client.Get(srv.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("HTTPS request to loopback was allowed")
+	}
+	if !strings.Contains(err.Error(), "拒绝访问本机/链路本地地址 127.0.0.1") {
+		t.Fatalf("HTTPS dial did not hit the sensitive-address guard: %v", err)
+	}
+}
+
 func TestRepeaterDirectHTTP2(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +393,10 @@ func TestRepeaterRejectsCrossHostRedirect(t *testing.T) {
 func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	s := &Server{m: &Manager{}}
 	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
-		tr := s.httpProxyTransport(httpExec{Proxy: scheme + "://user:pass@127.0.0.1:1080"})
+		tr, err := s.httpProxyTransport(httpExec{Proxy: scheme + "://user:pass@127.0.0.1:1080"})
+		if err != nil {
+			t.Fatalf("%s proxy transport: %v", scheme, err)
+		}
 		if tr == nil || tr.Proxy == nil {
 			t.Fatalf("%s proxy transport not configured: %#v", scheme, tr)
 		}
@@ -337,7 +416,10 @@ func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	// With capture disabled, the recording-proxy option must preserve the
 	// configured global proxy URL instead of treating it as a host:port.
 	s.m.globalProxy = "socks5://user:pass@127.0.0.1:1080"
-	tr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	tr, terr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	if terr != nil {
+		t.Fatalf("global SOCKS5 proxy: %v", terr)
+	}
 	if tr == nil || tr.Proxy == nil {
 		t.Fatal("global SOCKS5 proxy was not configured")
 	}
@@ -356,7 +438,10 @@ func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	defer captured.Close()
 	s.m.traffic = captured
 	s.m.trafficOn = true
-	tr = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	tr, terr = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	if terr != nil {
+		t.Fatalf("recording proxy: %v", terr)
+	}
 	if tr == nil || tr.Proxy == nil {
 		t.Fatal("recording proxy was not configured")
 	}
@@ -568,7 +653,7 @@ func TestRepeaterRawURLValidationAndSSRFGuard(t *testing.T) {
 		"http://example.test\\evil/path",
 		"http://example.test/a\nb",
 		"http://example.test:abc/path",
-		// 空格会拆散请求行（"GET /a b HTTP/1.1"），经代理时各层解析可能不一致；要空格请写 %20。
+		// 空格会拆散请求行，需要显式写成 %20。
 		"http://example.test/a b",
 		"http://example.test/a%20b?q=1 2",
 	} {
@@ -583,4 +668,46 @@ func TestRepeaterRawURLValidationAndSSRFGuard(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(body, "拒绝") {
 		t.Fatalf("opaque loopback status=%d body=%s", code, body)
 	}
+}
+
+// TestRepeaterOutboundUserAgent 重放请求的出站 UA 统一走 outbound_user_agent 设置；
+// 报文里显式写的 User-Agent 头优先（用户就是要原样重放）。
+func TestRepeaterOutboundUserAgent(t *testing.T) {
+	t.Setenv(repeaterAllowLocalEnv, "1")
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Run("配置了就带配置值", func(t *testing.T) {
+		const want = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+		gotUA = ""
+		probeUserAgent = func() string { return want }
+		t.Cleanup(func() { probeUserAgent = nil })
+		code, out, raw := repeaterTestSend(t, &Server{}, map[string]any{"url": srv.URL, "use_recording_proxy": false})
+		if code != http.StatusOK || out.Error != "" {
+			t.Fatalf("status=%d out=%+v raw=%s", code, out, raw)
+		}
+		if gotUA != want {
+			t.Fatalf("出站 UA 应用配置值，got %q want %q", gotUA, want)
+		}
+	})
+
+	t.Run("显式 User-Agent 头优先", func(t *testing.T) {
+		gotUA = ""
+		probeUserAgent = func() string { return "configured/1.0" }
+		t.Cleanup(func() { probeUserAgent = nil })
+		code, out, raw := repeaterTestSend(t, &Server{}, map[string]any{
+			"url": srv.URL, "use_recording_proxy": false,
+			"headers": map[string]string{"User-Agent": "explicit/2.0"},
+		})
+		if code != http.StatusOK || out.Error != "" {
+			t.Fatalf("status=%d out=%+v raw=%s", code, out, raw)
+		}
+		if gotUA != "explicit/2.0" {
+			t.Fatalf("显式头应覆盖配置 UA，got %q", gotUA)
+		}
+	})
 }

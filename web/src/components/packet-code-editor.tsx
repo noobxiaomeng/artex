@@ -1,11 +1,13 @@
 "use client";
-
 import * as React from "react";
-import { EditorState } from "@codemirror/state";
-import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
+
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { defaultHighlightStyle, HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { EditorState } from "@codemirror/state";
+import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+
+import { useUITranslation } from "@/i18n/use-ui-translation";
 
 const packetHighlight = HighlightStyle.define([
   { tag: tags.keyword, color: "#d95656", fontWeight: "700" },
@@ -35,6 +37,7 @@ const packetTheme = EditorView.theme(
   {
     "&": { height: "100%", backgroundColor: "transparent", color: "var(--foreground)" },
     ".cm-scroller": {
+      minHeight: 0,
       overflow: "auto",
       fontFamily: "var(--font-mono)",
       fontSize: "0.75rem",
@@ -62,14 +65,20 @@ export function PacketCodeEditor({
   onChange,
   readOnly = false,
   wrapLines = true,
-  ariaLabel = "HTTP 报文代码",
+  ariaLabel,
+  maxHeight,
 }: {
   value: string;
   onChange?: (value: string) => void;
   readOnly?: boolean;
   wrapLines?: boolean;
   ariaLabel?: string;
+  maxHeight?: string;
 }) {
+  const { ui } = useUITranslation();
+
+  ariaLabel ??= ui("screen.2aa7aa85337fc7");
+
   const host = React.useRef<HTMLDivElement>(null);
   const viewRef = React.useRef<EditorView | null>(null);
   const valueRef = React.useRef(value);
@@ -90,6 +99,7 @@ export function PacketCodeEditor({
         syntaxHighlighting(defaultHighlightStyle),
         syntaxHighlighting(packetHighlight),
         packetTheme,
+        ...(maxHeight ? [EditorView.theme({ "&": { height: "auto", maxHeight } })] : []),
         ...(wrapLines ? [EditorView.lineWrapping] : []),
         EditorView.editable.of(!readOnly),
         EditorState.readOnly.of(readOnly),
@@ -108,7 +118,7 @@ export function PacketCodeEditor({
       viewRef.current = null;
       view.destroy();
     };
-  }, [ariaLabel, readOnly, wrapLines]);
+  }, [ariaLabel, maxHeight, readOnly, wrapLines]);
 
   React.useEffect(() => {
     const view = viewRef.current;

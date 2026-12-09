@@ -186,6 +186,12 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
+	// 没有任何域名/IP/URL 候选串的资产（如 app 类型只有 bundle_id/app_name）不可能
+	// 违反白名单，也不可能命中拦截规则：直接放行。否则任务一启用 allow 规则，这类
+	// 资产就会被「不在允许范围内」永久挡在 insert_assets / add_intent 之外。
+	if len(domains)+len(ips)+len(urls) == 0 {
+		return AssetGateDecision{Allowed: true}
+	}
 	if hasEnabledRule(allowRules) {
 		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
 			return AssetGateDecision{Allowed: false, Reason: "不在任务允许(白名单)范围内，不允许测试"}

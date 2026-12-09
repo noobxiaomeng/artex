@@ -150,6 +150,136 @@ func TestUpsertIPBoundDomains(t *testing.T) {
 	}
 }
 
+// TestUpsertIPNormalizesIPv6Text 同一个 IPv6 地址的不同合法写法必须落到同一行 ip
+// 资产：uq_av2_ip 按文本去重，open_ports/bound_domains 与文本等值查询都依赖这个规范形式。
+func TestUpsertIPNormalizesIPv6Text(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	defer d.Exec(`DELETE FROM assets WHERE type='ip' AND ip='2001:db8::5'`)
+
+	id1, err := av2.UpsertIP(UpsertIPReq{IP: "2001:DB8:0:0:0:0:0:5", OpenPorts: []PortService{{Port: 22, Service: "ssh"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := d.QueryRow(`SELECT ip FROM assets WHERE id=$1`, id1).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "2001:db8::5" {
+		t.Fatalf("ip 应规范化为 2001:db8::5，实际存了 %q", stored)
+	}
+
+	// 另一种写法必须命中同一行（旧实现会各建一行）。
+	id2, err := av2.UpsertIP(UpsertIPReq{IP: "2001:db8::5", OpenPorts: []PortService{{Port: 443, Service: "https"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id2 != id1 {
+		t.Fatalf("同一 IPv6 的不同写法应去重到同一行：%d != %d", id2, id1)
+	}
+	var n, ports int
+	d.QueryRow(`SELECT count(*), max(cardinality(open_ports)) FROM assets WHERE type='ip' AND ip='2001:db8::5'`).Scan(&n, &ports)
+	if n != 1 {
+		t.Fatalf("同一 IPv6 应只有 1 行 ip 资产，实际 %d 行", n)
+	}
+	if ports != 2 {
+		t.Fatalf("两次上报的端口应合并在同一行，实际 %d 个", ports)
+	}
+
+	// AppendIPPort/AppendIPBoundDomain 的 ip 入参也要过规范化，否则按文本等值更新落空。
+	if err := av2.AppendIPPort("2001:0db8:0000::5", 8080, "http-alt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := av2.AppendIPBoundDomain("2001:0db8:0000::5", "svc.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	d.QueryRow(`SELECT cardinality(open_ports), cardinality(bound_domains) FROM assets WHERE id=$1`, id1).Scan(&ports, &n)
+	if ports != 3 {
+		t.Fatalf("AppendIPPort 未命中规范化的行：端口数 %d", ports)
+	}
+	if n != 1 {
+		t.Fatalf("AppendIPBoundDomain 未命中规范化的行：绑定域名数 %d", n)
+	}
+}
+
+// TestDeleteByHostNormalizesIPv6Text DeleteByHost 的 ip 匹配也是文本等值，写侧已规范化：
+// 传非规范写法的 IPv6 文本必须能删到那行（否则按 host 清理会静默漏掉 ip 资产）。
+func TestDeleteByHostNormalizesIPv6Text(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	defer d.Exec(`DELETE FROM assets WHERE type='ip' AND ip='2001:db8::9'`)
+
+	id, err := av2.UpsertIP(UpsertIPReq{IP: "2001:db8::9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts, err := av2.DeleteByHost("2001:0DB8:0000:0000:0000:0000:0000:0009")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["ip"] != 1 {
+		t.Fatalf("非规范写法的 IPv6 应删到 1 行 ip 资产，实际 %v", counts)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("ip 资产应已被删除，仍剩 %d 行", n)
+	}
+}
+
+// TestDeleteByHostMatchesLegacyNonCanonicalIPText 写侧规范化之前落库的存量行，ip 列里存的是
+// 非规范的 IPv6 文本（如 DNS 的 AAAA 展开写法）。delete_assets_by_host 的 host 入参是模型照抄
+// 资产列表看到的文本，按同一文本必须能删到那行；只按 normalizeAssetIP(host) 匹配会让这类清理
+// 静默变成 deleted=0 的空操作。直接 INSERT 模拟存量行（绕过写侧规范化）。
+func TestDeleteByHostMatchesLegacyNonCanonicalIPText(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	const legacyText = "2001:0db8:0000:0000:0000:0000:0000:00aa"
+	defer d.Exec(`DELETE FROM assets WHERE type='ip' AND ip=$1`, legacyText)
+	// 上一次失败可能留下同样的行，先清一次免撞 uq_av2_ip。
+	if _, err := d.Exec(`DELETE FROM assets WHERE type='ip' AND ip=$1`, legacyText); err != nil {
+		t.Fatalf("pre-clean: %v", err)
+	}
+
+	var id int64
+	if err := d.QueryRow(`INSERT INTO assets(type, ip) VALUES ('ip', $1) RETURNING id`, legacyText).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := av2.DeleteByHost(legacyText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["ip"] != 1 {
+		t.Fatalf("按存量非规范文本清理应删到 1 行 ip 资产，实际 %v（deleted=0 即静默空操作）", counts)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("存量 ip 资产应已被删除，仍剩 %d 行", n)
+	}
+}
+
+// TestNormalizeAssetIP 规范化的边界：空串原样、非法值原样（交给 ValidateAssetIP 报错）。
+func TestNormalizeAssetIP(t *testing.T) {
+	cases := map[string]string{
+		"":                     "",
+		"2001:DB8:0:0:0:0:0:1": "2001:db8::1",
+		"2001:db8::1":          "2001:db8::1",
+		"192.168.1.10":         "192.168.1.10",
+		"::ffff:192.168.1.10":  "192.168.1.10",
+		"not-an-ip":            "not-an-ip",
+	}
+	for in, want := range cases {
+		if got := normalizeAssetIP(in); got != want {
+			t.Errorf("normalizeAssetIP(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestAppendIPPort(t *testing.T) {
 	d, av2, _ := testSetup(t)
 	defer d.Close()
@@ -998,6 +1128,69 @@ func TestAssetIPRejectsHostname(t *testing.T) {
 		t.Fatalf("valid ip rejected: %v", err)
 	}
 	deleteAsset(d, id)
+}
+
+// TestQueryDSLNotEqualsKeepsNullRows 「排除某值」必须包含没填该字段的行：SQL 里
+// col NOT ILIKE / col <> 在 NULL 列上得到 NULL，会被 WHERE 丢弃，于是没有标题的资产
+// 会从 `page_title!=x` 的结果里静默消失。NULL 按空串看待（与读侧的 COALESCE 一致）。
+func TestQueryDSLNotEqualsKeepsNullRows(t *testing.T) {
+	d, assets, companies := testSetup(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	stamp := time.Now().UnixNano()
+	root := fmt.Sprintf("dsl-null-%d.invalid", stamp)
+	companyID, _, err := companies.UpsertCompany(root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	insert := func(pageTitle *string) int64 {
+		t.Helper()
+		var id int64
+		err := d.QueryRow(`INSERT INTO assets(type,url,page_title,root_domain,company_id,task_ids)
+   VALUES('service',$1,$2,$3,$4,'{}') RETURNING id`,
+			fmt.Sprintf("http://h-%d-%d.example/", stamp, len(ids)), pageTitle, root, companyID).Scan(&id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		return id
+	}
+	titled := "Login Portal"
+	withTitle := insert(&titled) // 有标题、无状态码
+	nullTitle := insert(nil)     // 两者都 NULL
+	nullTitle2 := insert(nil)    // 同上，证明不是单行巧合
+	t.Cleanup(func() {
+		_, _ = assets.DeleteByIDs(ids)
+		_, _ = d.Exec(`DELETE FROM companies WHERE id=$1`, companyID)
+	})
+
+	// 字符串字段：page_title!=Login 必须同时返回两条没有标题的资产。
+	got, err := assets.QueryDSL(fmt.Sprintf("root_domain==%s AND page_title!=Login", root), "", 0, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int64]bool{}
+	for _, a := range got {
+		seen[a.ID] = true
+	}
+	if seen[withTitle] {
+		t.Fatalf("有标题 %q 的资产不应出现在 page_title!=Login 结果里", titled)
+	}
+	for _, id := range []int64{nullTitle, nullTitle2} {
+		if !seen[id] {
+			t.Fatalf("没有标题的资产 #%d 被 page_title!= 漏掉了（结果 %v）", id, seen)
+		}
+	}
+
+	// 数字字段：status_code!=200 同样要保留 NULL 行（三条都没填状态码）。
+	got, err = assets.QueryDSL(fmt.Sprintf("root_domain==%s AND status_code!=200", root), "", 0, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(ids) {
+		t.Fatalf("status_code!=200 应返回全部 %d 条（都没填状态码），实际 %d 条", len(ids), len(got))
+	}
 }
 
 // TestQueryDSLInScopeMembership verifies that scope matching alone cannot import

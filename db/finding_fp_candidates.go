@@ -9,15 +9,15 @@ import (
 // 假点模式"时登记，人工 review 后决定是否沉淀进 false-positive-cases.md。
 // 与 G2 段其余账本同理：不设外键，发现删除后候选保留（判例价值不随发现消亡）。
 type FindingFPCandidate struct {
-	ID              int64      `json:"id"`
-	CreatedAt       time.Time  `json:"created_at"`
-	FindingID       int64      `json:"finding_id"`
-	TaskID          int64      `json:"task_id,omitempty"`
-	VulnClass       string     `json:"vulnclass"`
-	Source          string     `json:"source"`           // retester_not_reproduced / intake_rejected
-	Reason          string     `json:"reason"`           // 判假理由
-	EvidenceSummary string     `json:"evidence_summary"` // 证据摘要（超长截断）
-	RetestID        *int64     `json:"retest_id,omitempty"`
+	ID              int64     `json:"id"`
+	CreatedAt       time.Time `json:"created_at"`
+	FindingID       int64     `json:"finding_id"`
+	TaskID          int64     `json:"task_id,omitempty"`
+	VulnClass       string    `json:"vulnclass"`
+	Source          string    `json:"source"`           // retester_not_reproduced / intake_rejected
+	Reason          string    `json:"reason"`           // 判假理由
+	EvidenceSummary string    `json:"evidence_summary"` // 证据摘要（超长截断）
+	RetestID        *int64    `json:"retest_id,omitempty"`
 }
 
 const fpCandidateCols = `id, created_at, COALESCE(finding_id,0), COALESCE(task_id,0), vulnclass, source, reason, evidence_summary, retest_id`

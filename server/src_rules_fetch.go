@@ -109,9 +109,11 @@ func fetchRulePageGo(u string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 反爬基线：裸 Go UA 会被多数规则站拒绝——带标准浏览器头。仍被拒（强反爬/
+	// 反爬基线：裸 Go UA 会被多数规则站拒绝——带浏览器头。仍被拒（强反爬/
 	// 需登录）则走 curl 回退与 WebFetch/playwright 兜底指令。
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	// UA 统一走 settings:outbound_user_agent（与 egress_probe / WebFetch 同源）；
+	// 没配时退回 SDK 的中性浏览器 UA，不再是写死的 Chrome/131。
+	req.Header.Set("User-Agent", outboundUserAgentOrDefault())
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	resp, err := client.Do(req)
@@ -175,7 +177,7 @@ func fetchRulePageCurl(u string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), srcRulesHTTPTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "curl", "-sS", "--max-time", "12",
-		"-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"-A", outboundUserAgentOrDefault(),
 		"-H", "Accept-Language: zh-CN,zh;q=0.9", u)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out

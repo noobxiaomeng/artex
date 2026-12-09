@@ -493,7 +493,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING created_at`,
 }
 
 // TakeProfileSwitchNotice 取走任务的换档告知并清空列。行不存在 → 按「无告知」返回 ""。
-// 必须「先 SELECT … FOR UPDATE 取值、再 UPDATE 清空」：若写成 UPDATE … SET '' … RETURNING，
+// 必须「先 SELECT … FOR UPDATE 取值、再 UPDATE 清空」：若写成 UPDATE … SET ” … RETURNING，
 // 返回的永远是清空后的空串，告知静默丢失。
 func (d *DB) TakeProfileSwitchNotice(id int64) (string, error) {
 	tx, err := d.Begin()

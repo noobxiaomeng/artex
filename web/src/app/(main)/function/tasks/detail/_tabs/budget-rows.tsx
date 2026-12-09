@@ -10,6 +10,7 @@ import {
   budgetTokenText,
 } from "@/lib/budget";
 import type { BudgetUsage } from "@/lib/types";
+import { UIText } from "@/i18n/ui-text";
 
 // 百分比的颜色跟着位置走：没过线是灰的，过了提醒线转琥珀，用尽转红。
 const LEVEL_TEXT: Record<BudgetState, string> = {
@@ -65,7 +66,8 @@ export function BudgetRows({ usage, elapsedSeconds }: BudgetRowsProps) {
       )}
       {(usage.intent_budget_tokens > 0 || usage.intent_budget_calls > 0) && (
         <p className="text-muted-foreground text-xs">
-          单条意图的上限：
+
+          <UIText message="supplement.perIntentLimit" />
           {usage.intent_budget_tokens > 0 ? `${budgetTokenText(usage.intent_budget_tokens)} token` : "token 不限"} /{" "}
           {usage.intent_budget_calls > 0 ? `${budgetCountText(usage.intent_budget_calls)} 次` : "调用不限"}
         </p>

@@ -199,6 +199,68 @@ func TestReportFindingImpactGate(t *testing.T) {
 			t.Errorf("medium 不该被入库门槛拦：%q", text)
 		}
 	})
+	// 门槛判的是锚定后的级别：验证码类被报成 medium、锚定表会压回 low 的，同样不入库。
+	t.Run("闸开：锚定后压回 low 的 medium 也拦（登录无验证码）", func(t *testing.T) {
+		tools, _ := gatedToolSet(t, true)
+		var events []db.FindingGateEvent
+		res, text := reportFindingJSON(t, tools,
+			`{"vulnclass":"登录接口无验证码","severity":"medium","summary":"可无限次尝试密码",`+
+				`"evidence":"curl -s -X POST https://t.example.test/login -d user=a\nHTTP/1.1 200 OK"}`, &events)
+		if !res.IsError || !strings.Contains(text, "不予入库") {
+			t.Fatalf("锚定后是 low 的 medium 应被入库门槛拦：isError=%v %q", res.IsError, text)
+		}
+		if len(events) != 1 || events[0].Gate != "src_low_gate" || events[0].Action != "rejected" ||
+			events[0].Severity != "low" || events[0].Meta["from"] != "medium" {
+			t.Fatalf("应留一条 src_low_gate 的 rejected 事件（带原始级别 medium），实际 %+v", events)
+		}
+		// 被拦下就不该再有 severity_cap：压级只对入库的记录留痕。
+		for _, ev := range events {
+			if ev.Gate == "severity_cap" {
+				t.Fatalf("被拦下的记录不该留 severity_cap：%+v", events)
+			}
+		}
+		// 不入库：探索图里没有漏洞节点。
+		if nodes, err := tools.ts.ListByKind(db.KindFinding, 50); err != nil || len(nodes) != 0 {
+			t.Fatalf("被拦下后不该留下漏洞节点：%v err=%v", nodes, err)
+		}
+	})
+	// 闸关时同一条照常入库，压级与留痕都发生。
+	t.Run("闸关：锚定压级照常留 severity_cap 与 severity_note", func(t *testing.T) {
+		tools, _, pg := gatedToolSetOnDB(t, false)
+		var events []db.FindingGateEvent
+		res, text := reportFindingJSON(t, tools,
+			`{"vulnclass":"登录接口无验证码","severity":"medium","summary":"可无限次尝试密码",`+
+				`"evidence":"curl -s -X POST https://t.example.test/login -d user=a\nHTTP/1.1 200 OK"}`, &events)
+		if res.IsError {
+			t.Fatalf("闸关时不该被拦：%q", text)
+		}
+		var out struct {
+			FindingID    int64  `json:"finding_id,string"`
+			SeverityNote string `json:"severity_note"`
+		}
+		if err := json.Unmarshal([]byte(strings.SplitN(text, "\n", 2)[1]), &out); err != nil {
+			t.Fatalf("返回不是 JSON：%v %q", err, text)
+		}
+		if out.FindingID <= 0 || !strings.Contains(out.SeverityNote, "从 medium 调整为 low") {
+			t.Errorf("压级说明应有：id=%d note=%q", out.FindingID, out.SeverityNote)
+		}
+		stored, err := pg.GetFinding(out.FindingID)
+		if err != nil || stored == nil {
+			t.Fatalf("读回登记的漏洞失败：%v", err)
+		}
+		if stored.Severity != "low" {
+			t.Errorf("落库的级别应是锚定后的 low，实际 %q", stored.Severity)
+		}
+		var capped bool
+		for _, ev := range events {
+			if ev.Gate == "severity_cap" && ev.Action == "capped" && ev.Severity == "low" && ev.Meta["from"] == "medium" {
+				capped = true
+			}
+		}
+		if !capped {
+			t.Errorf("应留一条 severity_cap 的 capped 事件：%+v", events)
+		}
+	})
 	t.Run("闸关：low 不经这道闸", func(t *testing.T) {
 		tools, _ := gatedToolSet(t, false)
 		var events []db.FindingGateEvent

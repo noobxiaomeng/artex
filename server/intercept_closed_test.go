@@ -138,7 +138,7 @@ func TestClosedJudgeWiringAsksQuestionsAndStoresAnswers(t *testing.T) {
 		t.Fatal("the audit input is not what the model received")
 	}
 	s.m.interceptor.Log(ctx, 0, dec, "Bash", args, "denied")
-	rows, err := pg.ListTaskIntercepts("closed-judge-probe")
+	rows, err := pg.ListTaskIntercepts("closed-judge-probe", db.PendingInterceptListCap)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("rows=%d err=%v", len(rows), err)
 	}

@@ -3,6 +3,7 @@
 //
 // 条目的内容、描述、参考链接都是导入来的不可信素材：这里不产生任何按 HTML 解释的东西。
 
+import type { UITranslate } from "@/i18n/use-ui-translation";
 import type {
   Poc,
   PocCategory,
@@ -36,6 +37,14 @@ export function pocCategoryLabel(category: string | null | undefined): string {
   return isPocCategory(key) ? POC_CATEGORY_LABEL[key] : POC_CATEGORY_LABEL[""];
 }
 
+export function pocCategoryDisplay(category: string | null | undefined, ui: UITranslate): string {
+  const key = (category ?? "").trim().toLowerCase();
+  if (key === "recon") return ui("poc.categoryRecon");
+  if (key === "verify") return ui("poc.categoryVerify");
+  if (key === "exploit") return ui("poc.categoryExploit");
+  return ui("poc.categoryUnclassified");
+}
+
 /** Agent 在对话里经 add_poc 存进来的条目，来源记成这个值；一律未验证，直到管理员标已验证。 */
 export const POC_SOURCE_CONVERSATION = "conversation";
 
@@ -67,6 +76,20 @@ export function pocSeverity(severity: string | null | undefined): SeverityMeta {
   const meta = SEVERITY_META[key];
   if (meta) return { key, ...meta };
   return key ? { key, label: key, className: "" } : { key: "", label: "未标注", className: "" };
+}
+
+export function pocSeverityDisplay(severity: string | null | undefined, ui: UITranslate): SeverityMeta {
+  const meta = pocSeverity(severity);
+  const keys: Record<string, string> = {
+    critical: "fixed.critical",
+    high: "fixed.high",
+    medium: "fixed.medium",
+    low: "fixed.low",
+    info: "poc.severityInfo",
+  };
+  if (meta.key in keys) return { ...meta, label: ui(keys[meta.key]) };
+  if (!meta.key) return { ...meta, label: ui("poc.unlabeled") };
+  return meta;
 }
 
 export const POC_JOB_STATE_LABEL: Record<PocImportState, string> = {

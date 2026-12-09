@@ -168,7 +168,11 @@ func (d *docxBuilder) overview(doc DeliveryDoc) {
 	d.blank()
 	d.heading("漏洞统计", 1, false)
 	n := len(doc.Findings)
-	d.plain(fmt.Sprintf("共 %d 个漏洞：严重 %d、高危 %d、中危 %d、低危 %d。", n, doc.Stats["critical"], doc.Stats["high"], doc.Stats["medium"], doc.Stats["low"]))
+	statsLine := fmt.Sprintf("共 %d 个漏洞：严重 %d、高危 %d、中危 %d、低危 %d", n, doc.Stats["critical"], doc.Stats["high"], doc.Stats["medium"], doc.Stats["low"])
+	if doc.Stats["unassessed"] > 0 {
+		statsLine += fmt.Sprintf("、待评估 %d", doc.Stats["unassessed"])
+	}
+	d.plain(statsLine + "。")
 	if doc.Incomplete > 0 {
 		d.caption(fmt.Sprintf("其中 %d 个内容不全，正文中已标「待补录」。", doc.Incomplete))
 	}
@@ -179,7 +183,7 @@ func (d *docxBuilder) overview(doc DeliveryDoc) {
 			if f.CVSS4Score != nil && strings.TrimSpace(f.CVSS4Vector) != "" {
 				score = strconv.FormatFloat(*f.CVSS4Score, 'f', 1, 64)
 			}
-			rows = append(rows, []string{strconv.Itoa(f.Number), f.Title, f.SeverityLabel, score})
+			rows = append(rows, []string{strconv.Itoa(f.Number), SafeTitle(f.Title), f.SeverityLabel, score})
 		}
 		d.blank()
 		d.add(&docxTable{rows: rows, widths: []int{800, docxTextWidth - 800 - 1300 - 1300, 1300, 1300}})
@@ -188,12 +192,13 @@ func (d *docxBuilder) overview(doc DeliveryDoc) {
 }
 
 func (d *docxBuilder) finding(f DeliveryFinding, pageBreak, withDetailed bool) {
-	d.heading(fmt.Sprintf("%d. %s", f.Number, f.Title), 1, pageBreak)
+	title := SafeTitle(f.Title)
+	d.heading(fmt.Sprintf("%d. %s", f.Number, title), 1, pageBreak)
 	if f.Incomplete {
 		d.caption("内容不全，待补录：" + strings.Join(f.Missing, "、"))
 	}
 	d.label("漏洞标题：")
-	d.body(f.Title)
+	d.body(title)
 
 	d.label("漏洞危害：")
 	d.plain(f.HazardLine())
@@ -229,7 +234,7 @@ func (d *docxBuilder) finding(f DeliveryFinding, pageBreak, withDetailed bool) {
 	}
 
 	if withDetailed && strings.TrimSpace(f.Detailed) != "" {
-		d.heading(fmt.Sprintf("附录：%d. %s 的详细报告", f.Number, f.Title), 1, true)
+		d.heading(fmt.Sprintf("附录：%d. %s 的详细报告", f.Number, title), 1, true)
 		d.markdown(f.Detailed)
 	}
 }

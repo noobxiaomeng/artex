@@ -24,8 +24,19 @@ func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	return id, err
 }
 
+// clampLogLimit 兜底日志查询的条数：负数原样进 LIMIT 会让 PG 报
+// "LIMIT must not be negative"（接口 500），0 则让调用方按 len(rows)==limit 算出的
+// has_more 恒真、前端空转加载更多。所有读日志的入口共用同一默认值。
+func clampLogLimit(limit int) int {
+	if limit <= 0 {
+		return 200
+	}
+	return limit
+}
+
 // RecentLogs returns the most recent limit rows, oldest-first.
 func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
+	limit = clampLogLimit(limit)
 	rows, err := d.QueryContext(context.Background(),
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
@@ -47,11 +58,12 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ListLogsBefore returns up to limit rows with id < beforeID, oldest-first.
 func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
+	limit = clampLogLimit(limit)
 	rows, err := d.QueryContext(context.Background(),
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
@@ -74,5 +86,5 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, nil
+	return out, rows.Err()
 }

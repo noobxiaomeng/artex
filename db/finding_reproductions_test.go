@@ -131,6 +131,14 @@ func TestRecordFindingSavesReproduction(t *testing.T) {
 	if step.Traffic == nil || step.Traffic.BindingID <= 0 || step.Traffic.Method != "POST" || step.Traffic.Role != "proof" {
 		t.Fatalf("读接口应带绑定流量的摘要：%+v", step.Traffic)
 	}
+	// 读接口的摘要必须带上快照的 source_traffic_id：写侧的 traffic_id 认的是它，
+	// 页面据此回写才能通过引用校验（binding_id 是另一个 ID 空间，拿它回写必被拒）。
+	if step.Traffic.SourceTrafficID != fx.trafficID {
+		t.Fatalf("摘要应带快照的 source_traffic_id（写侧认的那个）：got %q want %q", step.Traffic.SourceTrafficID, fx.trafficID)
+	}
+	if step.Traffic.SourceTrafficID == strconv.FormatInt(step.Traffic.BindingID, 10) {
+		t.Fatalf("source_traffic_id 不能与绑定行主键混为一谈：%+v", step.Traffic)
+	}
 	if step.Replay == nil || step.Replay.ID != fx.replayID || step.Replay.Method != "POST" {
 		t.Fatalf("读接口应带留档摘要：%+v", step.Replay)
 	}

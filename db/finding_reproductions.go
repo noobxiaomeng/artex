@@ -48,11 +48,12 @@ type ReproductionStep struct {
 }
 
 type ReproductionTraffic struct {
-	BindingID int64  `json:"binding_id,string"`
-	Role      string `json:"role"`
-	Method    string `json:"method"`
-	URL       string `json:"url"`
-	Status    int    `json:"status"`
+	BindingID       int64  `json:"binding_id,string"`
+	SourceTrafficID string `json:"source_traffic_id"`
+	Role            string `json:"role"`
+	Method          string `json:"method"`
+	URL             string `json:"url"`
+	Status          int    `json:"status"`
 }
 
 type ReproductionReplay struct {
@@ -297,12 +298,11 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 		defer rows.Close()
 		for rows.Next() {
 			var ref ReproductionTraffic
-			var sourceID string
-			if err := rows.Scan(&ref.BindingID, &ref.Role, &sourceID, &ref.Method, &ref.URL, &ref.Status); err != nil {
+			if err := rows.Scan(&ref.BindingID, &ref.Role, &ref.SourceTrafficID, &ref.Method, &ref.URL, &ref.Status); err != nil {
 				return nil, err
 			}
 			for i := range out.Steps {
-				if out.Steps[i].TrafficID == sourceID && out.Steps[i].Traffic == nil {
+				if out.Steps[i].TrafficID == ref.SourceTrafficID && out.Steps[i].Traffic == nil {
 					out.Steps[i].Traffic = &ref
 				}
 			}

@@ -1,12 +1,9 @@
+"use client";
+
+import { useTranslation } from "react-i18next";
+
+import { type StatusDomain, statusMeta, taskStatusLabel, type Tone, toneClasses, toneDot } from "@/lib/status";
 import { cn } from "@/lib/utils";
-import {
-  statusMeta,
-  taskStatusLabel,
-  toneClasses,
-  toneDot,
-  type StatusDomain,
-  type Tone,
-} from "@/lib/status";
 
 export function StatusBadge({
   domain,
@@ -22,7 +19,8 @@ export function StatusBadge({
   stopReason?: string;
   className?: string;
 }) {
-  const meta = statusMeta(domain, value);
+  const { t } = useTranslation();
+  const meta = statusMeta(domain, value, t);
   return (
     <span
       className={cn(
@@ -31,10 +29,12 @@ export function StatusBadge({
         className,
       )}
     >
-      {dot && (
-        <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />
-      )}
-      {domain === "task" ? taskStatusLabel(value, stopReason) : meta.label}
+      {dot && <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />}
+      {domain === "task" && value === "timeout" && stopReason === "no_result"
+        ? t("taskUI.noResultStopped")
+        : domain === "task"
+          ? taskStatusLabel(value, stopReason)
+          : meta.label}
     </span>
   );
 }

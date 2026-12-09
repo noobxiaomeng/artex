@@ -26,7 +26,7 @@ import (
 // contiguous run is coalesced into a single record so the trace shows whole
 // messages, not dozens of fragments.
 func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
-	s := agentcore.NewSession(opts)
+	s := newAgentSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 	return captureRunSession(ctx, s, input, emit)
 }
@@ -44,7 +44,9 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
 		if r.Kind == "tool_use" || r.Kind == "tool_result" {
-			ledger.Add(r.Detail)
+			// 上报工具自己（report_finding）的入参与回显不进台账：入参里就是 evidence 原文，
+			// 记进去等于自证（见 evidence_verify.go 的 evidenceSelfTool）。
+			ledger.AddToolIO(r.Tool, r.Detail)
 		}
 		if r.Kind == "text" || r.Kind == "tool_result" {
 			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})

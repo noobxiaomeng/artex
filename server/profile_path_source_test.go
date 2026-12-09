@@ -77,8 +77,8 @@ func rootPaths(paths guard.ProfilePaths) []string {
 
 // TestDisabledPathSourceEmptyWithoutProfile 钉住关注点 3 的两半：没挂档位（task id 0 且
 // ctx 无 Runtime）不读库、不读盘；挂了空禁用表的档位（SRC）读一次库后返回空、不读盘。
-// 2026-12-04 起通用档禁了 clown-src、不再是空表的那一档（它走全流程，见
-// TestDisabledPathSourceGeneralProtectsClownSrc）。
+// 2026-12-04 起三档里只有红队档有禁用项，通用与 SRC 都是空表（红队档走全流程，见
+// TestDisabledPathSourceRedteamProtectsFofaSrc）。
 func TestDisabledPathSourceEmptyWithoutProfile(t *testing.T) {
 	// 第一半：pg 传 nil。真去读库会立刻炸，所以「不读库」是可断言的。
 	noProfile := newProfilePathSource(nil, filepath.Join(t.TempDir(), "no-such-skills"), t.TempDir())
@@ -126,12 +126,12 @@ func TestDisabledPathSourceEmptyWithoutProfile(t *testing.T) {
 	}
 }
 
-// TestDisabledPathSourceGeneralProtectsClownSrc 通用档从 2026-12-04 起禁了 clown-src（只在 SRC 档
-// 可见）：用真 yaml 建的通用档任务，clown-src 的目录要进 Roots——模型绕开 Skill 工具直接读它的
+// TestDisabledPathSourceRedteamProtectsFofaSrc 红队档从 2026-12-04 起禁了 fofa-src（三档里唯一的
+// 技能禁用项）：用真 yaml 建的红队档任务，fofa-src 的目录要进 Roots——模型绕开 Skill 工具直接读它的
 // 文件也不行；别的技能目录不进。
-func TestDisabledPathSourceGeneralProtectsClownSrc(t *testing.T) {
+func TestDisabledPathSourceRedteamProtectsFofaSrc(t *testing.T) {
 	skillRoot, dataRoot := profilePathTestRoots(t)
-	writeSkill(t, skillRoot, "clown-src")
+	writeSkill(t, skillRoot, "fofa-src")
 	writeSkill(t, skillRoot, "api-recon")
 
 	pg, err := db.Open(dbtest.DSN(t))
@@ -140,7 +140,7 @@ func TestDisabledPathSourceGeneralProtectsClownSrc(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pg.Close() })
 	assertIsolatedPostgres(t, pg)
-	id := createProfileTask(t, pg, "general")
+	id := createProfileTask(t, pg, "redteam")
 
 	src := newProfilePathSource(pg, skillRoot, dataRoot)
 	paths, err := src.DisabledPaths(taskCtxWithID(id))
@@ -148,10 +148,10 @@ func TestDisabledPathSourceGeneralProtectsClownSrc(t *testing.T) {
 		t.Fatalf("DisabledPaths: %v", err)
 	}
 	roots := rootPaths(paths)
-	if len(roots) != 1 || !hasPathSuffix(roots, filepath.Join(skillRoot, "clown-src")) {
-		t.Fatalf("通用档应只把 clown-src 的目录纳入 Roots，got %v", roots)
+	if len(roots) != 1 || !hasPathSuffix(roots, filepath.Join(skillRoot, "fofa-src")) {
+		t.Fatalf("红队档应只把 fofa-src 的目录纳入 Roots，got %v", roots)
 	}
-	if paths.Profile != "general" {
+	if paths.Profile != "redteam" {
 		t.Fatalf("Profile 应报出读到的档位 key，got %q", paths.Profile)
 	}
 }
@@ -161,7 +161,7 @@ func TestDisabledPathSourceGeneralProtectsClownSrc(t *testing.T) {
 func TestDisabledPathSourceReadsDBCurrentSnapshot(t *testing.T) {
 	skillRoot, dataRoot := profilePathTestRoots(t)
 	writeSkill(t, skillRoot, "fofa-src")
-	writeSkill(t, skillRoot, "clown-src")
+	writeSkill(t, skillRoot, "web-fingerprint-fofa")
 
 	pg, err := db.Open(dbtest.DSN(t))
 	if err != nil {
@@ -178,8 +178,11 @@ func TestDisabledPathSourceReadsDBCurrentSnapshot(t *testing.T) {
 		t.Fatalf("读 DB 当前快照失败: %v", err)
 	}
 	roots := rootPaths(paths)
-	if !hasPathSuffix(roots, filepath.Join(skillRoot, "fofa-src")) || !hasPathSuffix(roots, filepath.Join(skillRoot, "clown-src")) {
-		t.Fatalf("红队档应把两个被禁技能目录都纳入 Roots，got %v", roots)
+	if !hasPathSuffix(roots, filepath.Join(skillRoot, "fofa-src")) {
+		t.Fatalf("红队档应把被禁的 fofa-src 目录纳入 Roots，got %v", roots)
+	}
+	if hasPathSuffix(roots, filepath.Join(skillRoot, "web-fingerprint-fofa")) {
+		t.Fatalf("红队档没有禁 web-fingerprint-fofa，它的目录不该进 Roots，got %v", roots)
 	}
 	// 禁用表非空 → 必须给出基准目录（任务目录及其上级兜底）：相对路径靠它们解析。
 	if len(paths.Bases) == 0 {
@@ -230,8 +233,8 @@ func TestDisabledPathSourceMapsSkillDirs(t *testing.T) {
 	skillRoot, dataRoot := profilePathTestRoots(t)
 	writeSkill(t, skillRoot, "fofa-src")
 	writeSkill(t, skillRoot, "fofa-src-v2") // 兄弟目录，不该被选中
-	flat := filepath.Join(skillRoot, "clown-src.md")
-	if err := os.WriteFile(flat, []byte("---\nname: clown-src\n---\nbody\n"), 0o644); err != nil {
+	flat := filepath.Join(skillRoot, "flat-skill.md")
+	if err := os.WriteFile(flat, []byte("---\nname: flat-skill\n---\nbody\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,7 +245,7 @@ func TestDisabledPathSourceMapsSkillDirs(t *testing.T) {
 	t.Cleanup(func() { _ = pg.Close() })
 	assertIsolatedPostgres(t, pg)
 	id := createProfileTask(t, pg, "redteam")
-	snap := snapshotWithDisabled(t, "redteam", []string{"fofa-src", "clown-src", "no-such-skill"}, nil)
+	snap := snapshotWithDisabled(t, "redteam", []string{"fofa-src", "flat-skill", "no-such-skill"}, nil)
 	if _, err := pg.Exec(`UPDATE tasks SET profile_snapshot=$2::jsonb WHERE id=$1`, id, string(snap)); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +257,7 @@ func TestDisabledPathSourceMapsSkillDirs(t *testing.T) {
 	}
 	roots := rootPaths(paths)
 	if len(roots) != 2 {
-		t.Fatalf("应只有目录型 fofa-src 与平铺 clown-src.md 两条，got %v", roots)
+		t.Fatalf("应只有目录型 fofa-src 与平铺 flat-skill.md 两条，got %v", roots)
 	}
 	if !hasPathSuffix(roots, filepath.Join(skillRoot, "fofa-src")) {
 		t.Errorf("缺目录型技能 %v", roots)
@@ -272,7 +275,7 @@ func TestDisabledPathSourceMapsSkillDirs(t *testing.T) {
 			t.Fatalf("技能根目录本身不许进 Roots（那等于拦掉全部技能）：%v", roots)
 		}
 	}
-	if !stringIn(labels, "fofa-src") || !stringIn(labels, "clown-src") {
+	if !stringIn(labels, "fofa-src") || !stringIn(labels, "flat-skill") {
 		t.Fatalf("Roots 的 Label 应是被禁技能名，got %v", labels)
 	}
 }

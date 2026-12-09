@@ -399,6 +399,9 @@ func (e *Engine) claimBudgetSettle(ctx context.Context, t *Task) bool {
 		return false
 	}
 	t.updateLifecycle(func(s *taskLifecycleState) { s.StopReason = db.StopReasonBudget })
+	// Workers may settle a seeded task before any planner round. The coordinator
+	// owns its own idempotency and waits for the current worker to drain.
+	e.startDeadlineCoordinator(ctx, t)
 	summary := budgetSettlePrefix + b.settleText() + "，任务自动收尾。要继续就调高预算后再点继续"
 	log.Printf("[budget] task %s %s", t.ID, summary)
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})

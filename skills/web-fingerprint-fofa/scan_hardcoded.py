@@ -56,21 +56,53 @@ def group1_console(raw: str):
     return re.findall(r"console\.log\(\s*['\"]([^'\"\n]{2,200})['\"]", raw)
 
 
+# gb18030 能把随机字节映射成汉字；纯路径样式 token 需要额外的中文文本判据，
+# 允许常见排版/版权符号及真实公司名中的 GBK 专有字，同时拒绝大比例的生僻伪中文。
+_COMMON_HANZI_MIN_RATIO = 0.75
+
+
+def _chinese_like(text: str) -> bool:
+    hanzi = common = 0
+    for c in text:
+        if c.isspace() or " " <= c <= "~" or "\uff00" <= c <= "\uffef":
+            continue
+        if c in "\u00b7\u2014\u2026\u2018\u2019\u201c\u201d\u00a9\u00ae\u2122":
+            continue
+        if "\u4e00" <= c <= "\u9fa5" or "\u3000" <= c <= "\u303f":
+            try:
+                c.encode("gbk")
+            except UnicodeEncodeError:
+                return False
+            if "\u4e00" <= c <= "\u9fa5":
+                hanzi += 1
+                try:
+                    c.encode("gb2312")
+                    common += 1
+                except UnicodeEncodeError:
+                    pass
+            continue
+        return False
+    if hanzi == 0:
+        return True
+    return common / hanzi >= _COMMON_HANZI_MIN_RATIO
+
+
 def group2_base64(raw: str):
     def plausible(cand: str) -> bool:
-        if re.fullmatch(r"[0-9a-fA-F]+", cand):        # 十六进制串
+        # 十六进制串 / UUID 是标识符；含 '/' 的真实中文 base64 不能整条丢弃。
+        if re.fullmatch(r"[0-9a-fA-F\-]+", cand):
             return False
         if re.fullmatch(r"[A-Za-z_]+", cand):           # 驼峰标识符
             return False
-        if "/" in cand and re.fullmatch(r"[\w\-./]+", cand):  # 路径样式
-            return False
         return True
 
-    def strict_decode(blob: bytes):
+    def strict_decode(blob: bytes, require_chinese: bool = False):
         for enc in ("utf-8", "gb18030"):
             try:
                 text = blob.decode(enc)  # 严格解码，乱码字节过不了这一关
             except UnicodeDecodeError:
+                continue
+            if enc == "gb18030" and require_chinese and not _chinese_like(text):
                 continue
             cjk = len(re.findall(r"[一-龥]", text))
             if cjk < 2:
@@ -83,21 +115,20 @@ def group2_base64(raw: str):
         return None
 
     found = []
-    for cand in set(re.findall(r"[A-Za-z0-9+/]{24,}={0,2}", raw)):
+    for cand in set(re.findall(r"[A-Za-z0-9+/_-]{24,}={0,2}", raw)):
         if not plausible(cand):
             continue
         s = cand[: len(cand) - (len(cand) % 4)]  # 4 字符对齐截断
         if len(s) < 24:
             continue
-        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-            try:
-                blob = decoder(s + "=" * (-len(s) % 4), validate=True)
-            except Exception:
-                continue
-            text = strict_decode(blob)
-            if text:
-                found.append((cand, text))
-                break
+        try:
+            blob = base64.b64decode(s + "=" * (-len(s) % 4), altchars=b"-_", validate=True)
+        except Exception:
+            continue
+        path_style = bool(re.fullmatch(r"[\w\-./]+", cand))
+        text = strict_decode(blob, require_chinese=path_style)
+        if text:
+            found.append((cand, text))
     return found
 
 
@@ -140,11 +171,11 @@ def group5_chinese(plain: str):
 
 def group6_assets(raw: str):
     paths = re.findall(
-        r"(?:src|href)=[\"'](/[^\"'#?\s]+\.(?:css|js|ico|png|jpe?g|gif|woff2?|map))",
+        r"(?:src|href)=[\"']((?:\.?\.?/|(?:[A-Za-z0-9_./-]+/))?[A-Za-z0-9_./-]*\.(?:css|js|ico|png|jpe?g|gif|woff2?|map))",
         raw,
         re.I,
     )
-    return [w for w, _ in Counter(paths).most_common(20)]
+    return [w for w, _ in Counter(p for p in paths if not re.match(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//)", p)).most_common(20)]
 
 
 def main():
@@ -164,12 +195,12 @@ def main():
         n_files += 1
         raw_all.append(raw)
         plain_all.append(plain)
-        c1 += group1_console(raw)
+        c1 += group1_console(plain)
         c2 += group2_base64(raw)
         cl, ot = group3_hosts(raw)
         c3_cloud += cl
         c3_other += ot
-        c4 += group4_comments(raw)
+        c4 += group4_comments(plain)
 
     lines = [f"# scan_hardcoded 扫描报告  dir={root}  files={n_files}", ""]
     lines += ["## [1] console.log 写死串", ""]

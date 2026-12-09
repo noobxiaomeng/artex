@@ -193,13 +193,15 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int) []s
 			return true
 		}
 		args, resolved := constantCallArgs(args, constants)
-		name, ok := staticCommandName(args[0])
-		if !resolved || !ok {
+		// The command name is only checked here; unwrapScriptCall resolves the
+		// real entry (it also strips env/sudo/... wrappers) a few lines below.
+		_, staticEntry := staticCommandName(args[0])
+		if !resolved || !staticEntry {
 			refs = append(refs, scriptReference{problem: "动态命令入口，无法确定是否执行脚本"})
 			return true
 		}
 		wrappedArgs := args
-		args, name, ok = unwrapScriptCall(args)
+		args, name, ok := unwrapScriptCall(args)
 		if !ok {
 			refs = append(refs, scriptReference{problem: "包装命令的执行入口不确定"})
 			return true
@@ -362,7 +364,7 @@ func knownScriptExtension(path string) bool {
 
 func captureScripts(workingDir, tool string, arguments json.RawMessage) ([]ReviewScript, string) {
 	switch tool {
-	case "Bash", "shell_open", "shell_send", "command", "script":
+	case "Bash", "shell_open", "shell_send", "command", "script", "Monitor":
 	default:
 		return nil, "not_applicable"
 	}

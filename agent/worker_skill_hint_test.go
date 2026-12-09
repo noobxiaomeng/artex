@@ -16,19 +16,19 @@ func TestSkillHintMatchesSkillNamePassthrough(t *testing.T) {
 	w.skillTriggersFn = func() []SkillTrigger {
 		called = true
 		return []SkillTrigger{
-			{Skill: "attack-surface-matrix", Keywords: []string{"攻击面", "覆盖测试"}},
-			{Skill: "clown-src", Keywords: []string{"Web SRC"}},
+			{Skill: "web-fingerprint-fofa", Keywords: []string{"指纹", "FOFA"}},
+			{Skill: "fofa-src", Keywords: []string{"Web SRC"}},
 		}
 	}
-	visible := []string{"attack-surface-matrix", "clown-src"}
+	visible := []string{"web-fingerprint-fofa", "fofa-src"}
 	// 意图 summary 只含 skill 名（planner 传递标记形态），不含任何关键词。
-	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"按 attack-surface-matrix 的打法对 x.com 做覆盖排查"}`)}
+	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"按 web-fingerprint-fofa 的打法对 x.com 做覆盖排查"}`)}
 
 	hint := w.skillHintFor(intent, visible)
 	if !called {
 		t.Fatal("skillTriggersFn 未被调用")
 	}
-	if !strings.Contains(hint, "attack-surface-matrix") {
+	if !strings.Contains(hint, "web-fingerprint-fofa") {
 		t.Fatalf("skill 名传递未点名，hint=%q", hint)
 	}
 	if !strings.Contains(hint, "意图文本点名了它") {
@@ -40,11 +40,11 @@ func TestSkillHintMatchesSkillNamePassthrough(t *testing.T) {
 func TestSkillHintKeywordPathStillWorks(t *testing.T) {
 	w := &Worker{}
 	w.skillTriggersFn = func() []SkillTrigger {
-		return []SkillTrigger{{Skill: "ddddocr", Keywords: []string{"验证码"}}}
+		return []SkillTrigger{{Skill: "fofa-src", Keywords: []string{"资产测绘"}}}
 	}
-	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"绕过登录验证码进入后台"}`)}
-	hint := w.skillHintFor(intent, []string{"ddddocr"})
-	if !strings.Contains(hint, "ddddocr") {
+	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"先做一轮资产测绘再决定入口"}`)}
+	hint := w.skillHintFor(intent, []string{"fofa-src"})
+	if !strings.Contains(hint, "fofa-src") {
 		t.Fatalf("关键词路径失效，hint=%q", hint)
 	}
 }
@@ -53,14 +53,14 @@ func TestSkillHintKeywordPathStillWorks(t *testing.T) {
 func TestSkillHintInvisibleAndNoMatch(t *testing.T) {
 	w := &Worker{}
 	w.skillTriggersFn = func() []SkillTrigger {
-		return []SkillTrigger{{Skill: "ddddocr", Keywords: []string{"验证码"}}}
+		return []SkillTrigger{{Skill: "fofa-src", Keywords: []string{"资产测绘"}}}
 	}
-	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"处理验证码"}`)}
-	if hint := w.skillHintFor(intent, []string{"clown-src"}); hint != "" {
+	intent := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"做一轮资产测绘"}`)}
+	if hint := w.skillHintFor(intent, []string{"web-fingerprint-fofa"}); hint != "" {
 		t.Fatalf("不可见 skill 不应点名，hint=%q", hint)
 	}
 	intent2 := &db.Node{Kind: db.KindIntent, Payload: []byte(`{"summary":"查看 robots.txt"}`)}
-	if hint := w.skillHintFor(intent2, []string{"ddddocr"}); hint != "" {
+	if hint := w.skillHintFor(intent2, []string{"fofa-src"}); hint != "" {
 		t.Fatalf("无匹配不应点名，hint=%q", hint)
 	}
 }

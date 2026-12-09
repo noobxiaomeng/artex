@@ -13,6 +13,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import type { DeliveryFinding, FindingDeliveryResponse } from "@/lib/types";
 import { copyText } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 const SECTION_LABEL = [
   ["hazard", "危害"],
@@ -59,7 +60,8 @@ export function FindingDeliveryCard({
       <CardHeader className="flex-row items-center justify-between gap-2">
         <CardTitle className="flex items-center gap-1.5 text-sm">
           <FileCheck2Icon className="size-4 text-muted-foreground" />
-          交付
+
+          <UIText message="supplement.delivery" />
         </CardTitle>
         {delivery ? (
           <Badge
@@ -92,7 +94,7 @@ export function FindingDeliveryCard({
                         </Badge>
                       </span>
                     ) : (
-                      <span className="text-amber-600 dark:text-amber-400">待补录</span>
+                      <span className="text-amber-600 dark:text-amber-400"><UIText message="supplement.incompleteDelivery" /></span>
                     )}
                   </dd>
                 </div>
@@ -101,21 +103,25 @@ export function FindingDeliveryCard({
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" disabled={readOnly} onClick={onEdit}>
                 <PencilIcon data-icon="inline-start" />
-                编辑交付内容
+
+                <UIText message="supplement.editDeliveryContent" />
               </Button>
               <Button size="sm" variant="ghost" onClick={() => void copySnippet(delivery)}>
                 <CopyIcon data-icon="inline-start" />
-                复制交付片段
+
+                <UIText message="supplement.copyDeliverySnippet" />
               </Button>
             </div>
             <Button asChild size="sm" variant="link" className="h-auto justify-start px-0 text-xs">
               <Link href={`/function/deliverables?finding=${encodeURIComponent(String(delivery.finding_id))}`}>
                 <FileTextIcon data-icon="inline-start" />
-                带进交付报告
+
+                <UIText message="supplement.includeInDeliveryReport" />
               </Link>
             </Button>
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              报告用的是生成时的快照；改了交付内容要重新生成。
+
+              <UIText message="supplement.reportSnapshotHint" />
             </p>
           </>
         ) : (

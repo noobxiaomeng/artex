@@ -52,8 +52,8 @@ type LLMProfile struct {
 	// MaxTokensField picks the request key carrying MaxTokens, for format
 	// "openai" only: "" = max_tokens (default); "max_completion_tokens" = the
 	// newer key, which OpenAI's reasoning models require and whose budget covers
-	// reasoning tokens plus visible output. Ignored by anthropic and
-	// openai-responses, which name the field themselves.
+	// reasoning tokens plus visible output. Ignored by anthropic,
+	// openai-responses, and gemini, which name the field themselves.
 	MaxTokensField string `json:"max_tokens_field"`
 	// SessionHeaderKey, when non-empty, names a custom HTTP header sent on every
 	// request built from this profile; its value is the current run's session id
@@ -550,6 +550,9 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 	if err = byID(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`, mcp); err != nil {
 		return
 	}
+	// 注意：这里数的是库里的行数，**不过滤**已删 skill 的幽灵行（读接口 pgGetAgent 会按
+	// 磁盘过滤）。所以 agent 卡片的「Skill N」可能比编辑器里列出的多——那是库内行数，
+	// 不是当前可装配的 skill 数。要精确就改读接口，不在计数层做（计数层没有磁盘信息）。
 	if err = byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
 		return
 	}

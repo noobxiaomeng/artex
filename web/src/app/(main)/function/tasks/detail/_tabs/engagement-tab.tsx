@@ -65,6 +65,7 @@ import type {
   TaskEngagement,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 // 作战状态每 15 秒刷新一次：每次读取后端都会按任务数据现算一遍进度。
 const POLL_SECONDS = 15;
@@ -112,7 +113,7 @@ function TrackNode({ item, current, target }: { item: EngagementBox; current: En
       <span className={cn("rounded-md border px-1.5 py-0.5 text-[10px] font-medium", trackNodeClass(item, current))}>
         {BOX_META[item].short}
       </span>
-      {item === target ? <span className="text-[9px] text-muted-foreground">目标</span> : null}
+      {item === target ? <span className="text-[9px] text-muted-foreground"><UIText message="screen.repeaterDestination" /></span> : null}
     </>
   );
 }
@@ -171,7 +172,8 @@ function StageRail({
             </div>
             <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
               <span className="tabular-nums">
-                闸门 {record?.passed ?? 0}/{record?.blocking ?? 0}
+
+                <UIText message="supplement.gatesSuffix" /> {record?.passed ?? 0}/{record?.blocking ?? 0}
               </span>
               <span className="text-muted-foreground/40">·</span>
               <span>{STAGE_STATUS_LABEL[status]}</span>
@@ -263,7 +265,8 @@ function GateRow({
             disabled={busy}
             onClick={() => onRestore(gate)}
           >
-            撤回人工取消，恢复按数据判定
+
+            <UIText message="supplement.restoreGateDataVerdict" />
           </button>
         ) : null}
       </div>
@@ -295,11 +298,12 @@ function EvolutionSuggestion({
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px]">
         {rule.to_box ? <BoxBadge box={rule.to_box} /> : null}
-        {targetStage ? <span className="text-muted-foreground">阶段 → {targetStage.name}</span> : null}
+        {targetStage ? <span className="text-muted-foreground"><UIText message="supplement.stageArrow" /> {targetStage.name}</span> : null}
         {targetMode ? (
           <span className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5">
             <ModeIcon modeKey={targetMode.key} className="size-3" />
-            建议转「{targetMode.name}」
+
+            <UIText message="supplement.suggestSwitchToPrefix" />{targetMode.name}」
           </span>
         ) : null}
       </div>
@@ -316,7 +320,8 @@ function EvolutionSuggestion({
       </div>
       <Button type="button" size="sm" variant="outline" className="mt-2 h-7" onClick={() => onAdopt(rule)}>
         <GitCompareArrowsIcon data-icon="inline-start" />
-        采纳演进
+
+        <UIText message="supplement.adoptEvolution" />
       </Button>
     </div>
   );
@@ -328,16 +333,17 @@ function UnboundMode() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <TargetIcon className="size-4" />
-          本任务没有绑作战模式
+
+          <UIText message="supplement.taskNoEngagementMode" />
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm leading-relaxed text-muted-foreground">
-          作战模式在建任务时选定，之后不变：它给任务一套阶段路线、逐阶段闸门和盒型演进规则，planner
-          按这个节奏推进。想用某个模式，带着它新建一个任务；用 spawn_task 派生的子任务会继承父任务的模式。
+
+          <UIText message="supplement.taskNoEngagementModeDescription" />
         </p>
         <Button asChild variant="outline" size="sm">
-          <Link href="/function/modes">浏览模式库</Link>
+          <Link href="/function/modes"><UIText message="supplement.browseModeLibrary" /></Link>
         </Button>
       </CardContent>
     </Card>
@@ -391,10 +397,8 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
         if (errorStatus(error) === 404) setUnbound(true);
         else setReloadError(errMsg(error));
       } finally {
-        if (mine === loadSeq.current) {
-          setLoaded(true);
-          if (!quiet) setReloading(false);
-        }
+        if (mine === loadSeq.current) setLoaded(true);
+        if (!quiet) setReloading(false);
       }
     },
     [taskId],
@@ -459,7 +463,7 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
     if (!loaded) {
       return (
         <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-          <Loader2Icon className="size-4 animate-spin" /> 加载作战状态…
+          <Loader2Icon className="size-4 animate-spin" />  <UIText message="supplement.loadingEngagementState" />
         </div>
       );
     }
@@ -468,7 +472,8 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
       <div className="flex flex-col items-center justify-center gap-3 py-16 text-center text-sm text-destructive">
         {reloadError ? `读作战状态失败：${reloadError}` : `模式定义「${state?.mode ?? ""}」读不到`}
         <Button size="sm" variant="outline" onClick={() => void load(false)}>
-          重试
+
+          <UIText message="screen.b8784c8dd5636f" />
         </Button>
       </div>
     );
@@ -521,40 +526,44 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
                 ) : (
                   <RefreshCwIcon data-icon="inline-start" />
                 )}
-                重新判定
+
+                <UIText message="supplement.reevaluate" />
               </Button>
               <Button asChild size="sm" variant="ghost">
-                <Link href={`/function/modes/detail?key=${encodeURIComponent(mode.key)}`}>模式详情</Link>
+                <Link href={`/function/modes/detail?key=${encodeURIComponent(mode.key)}`}><UIText message="supplement.modeDetails" /></Link>
               </Button>
             </div>
           </div>
 
           {reloadError ? (
             <div className="rounded-md border border-amber-500/40 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-400">
-              上一次刷新失败：{reloadError}；下面是上一次读到的状态。
+
+              <UIText message="supplement.lastRefreshFailedPrefix" />{reloadError}<UIText message="supplement.lastRefreshFailedSuffix" />
             </div>
           ) : null}
 
           <div className="flex items-center gap-3">
             <Progress value={gates.percent} className="h-1.5 flex-1" aria-label="闸门进度" />
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-              闸门进度 {gates.percent}%（{gates.passed}/{gates.total}）
+
+              <UIText message="supplement.gateProgress" /> {gates.percent}%（{gates.passed}/{gates.total}）
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
             <span className="flex items-center gap-1">
               <TargetIcon className="size-3" />
-              当前阶段：
+
+              <UIText message="supplement.currentStageLabel" />
               <span className="font-medium text-foreground">{currentStageDef.name}</span>
             </span>
             {currentRecord ? (
               <span className="flex items-center gap-1">
                 <ShieldCheckIcon className="size-3" />
-                {currentRecord.blocking} 个阻塞闸门 · 已过 {currentRecord.passed}
+                {currentRecord.blocking}  <UIText message="supplement.blockingGatesPassedSuffix" /> {currentRecord.passed}
               </span>
             ) : null}
-            {nextStageDef ? <span>下一阶段：{nextStageDef.name}</span> : <span>已是最后一个阶段</span>}
+            {nextStageDef ? <span><UIText message="supplement.nextStageLabel" />{nextStageDef.name}</span> : <span><UIText message="supplement.lastStageReached" /></span>}
           </div>
 
           {hint ? (
@@ -588,7 +597,7 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
                 >
                   {focusedStatus === "active" ? "当前阶段" : STAGE_STATUS_LABEL[focusedStatus]}
                 </span>
-                <span className="text-[11px] text-muted-foreground">预算 {focusedDef.budget}%</span>
+                <span className="text-[11px] text-muted-foreground"><UIText message="supplement.budget" /> {focusedDef.budget}%</span>
               </div>
               {focusedDef.id !== currentStageDef.id ? (
                 <Button
@@ -598,7 +607,8 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
                   className="h-7"
                   onClick={() => setFocus(currentStageDef.id)}
                 >
-                  回到当前阶段
+
+                  <UIText message="supplement.backToCurrentStage" />
                 </Button>
               ) : null}
             </CardHeader>
@@ -616,10 +626,10 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
               </div>
               <Separator />
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium">闸门检查</span>
+                <span className="text-xs font-medium"><UIText message="supplement.gateChecks" /></span>
                 {focusedRecord ? (
                   <span className="text-[11px] tabular-nums text-muted-foreground">
-                    {focusedRecord.passed}/{focusedRecord.blocking} 个阻塞闸门已通过
+                    {focusedRecord.passed}/{focusedRecord.blocking}  <UIText message="supplement.blockingGatesPassedCount" />
                   </span>
                 ) : null}
               </div>
@@ -636,11 +646,12 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
                     />
                   ))
                 ) : (
-                  <li className="text-xs text-muted-foreground">这个阶段没有闸门。</li>
+                  <li className="text-xs text-muted-foreground"><UIText message="supplement.stageHasNoGates" /></li>
                 )}
               </ul>
               <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                产出：{focusedDef.deliverables.join("、")}
+
+                <UIText message="supplement.deliverablesLabel" />{focusedDef.deliverables.join("、")}
               </div>
             </CardContent>
           </Card>
@@ -650,13 +661,15 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
             <CardHeader className="px-4 pt-4 pb-2">
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <GitCompareArrowsIcon className="size-4" />
-                演进记录
+
+                <UIText message="supplement.evolutionHistory" />
               </CardTitle>
             </CardHeader>
             <CardContent className="px-4 py-3">
               {adopted.length === 0 ? (
                 <p className="py-2 text-xs text-muted-foreground">
-                  还没有采纳过演进。拿到 shell、发现源码泄露或命中开源指纹时，右侧会出现可采纳的演进建议。
+
+                  <UIText message="supplement.evolutionHistoryEmpty" />
                 </p>
               ) : (
                 <ol className="space-y-3">
@@ -675,7 +688,8 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
                         <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
                           {rule.to_box ? (
                             <>
-                              盒型 →
+
+                              <UIText message="supplement.boxArrow" />
                               <BoxBadge box={rule.to_box} className="px-1 py-0 text-[9px]" />
                             </>
                           ) : null}
@@ -699,12 +713,13 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
             <CardHeader className="px-4 pt-4 pb-2">
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <ZapIcon className="size-4 text-amber-500" />
-                演进建议
+
+                <UIText message="supplement.evolutionSuggestions" />
               </CardTitle>
             </CardHeader>
             <CardContent className="flex flex-col gap-2 px-4 py-3">
               {suggestions.length === 0 ? (
-                <p className="py-2 text-xs text-muted-foreground">没有待采纳的演进规则，按阶段路线推进即可。</p>
+                <p className="py-2 text-xs text-muted-foreground"><UIText message="supplement.noPendingEvolutionRules" /></p>
               ) : (
                 suggestions.map((rule) => (
                   <EvolutionSuggestion
@@ -723,7 +738,8 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
             <CardHeader className="px-4 pt-4 pb-2">
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <ShieldCheckIcon className="size-4" />
-                判定依据（任务数据）
+
+                <UIText message="supplement.verdictBasisTaskData" />
               </CardTitle>
             </CardHeader>
             <CardContent className="px-4 py-3">
@@ -742,12 +758,13 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
 
           <Card className="gap-0 py-0">
             <CardHeader className="px-4 pt-4 pb-2">
-              <CardTitle className="text-sm">路线</CardTitle>
+              <CardTitle className="text-sm"><UIText message="supplement.route" /></CardTitle>
             </CardHeader>
             <CardContent className="space-y-2 px-4 py-3">
               <ModeRoute mode={mode} />
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                阶段闸门写在任务简报里，planner 按此推进；当前阶段由闸门决定，人工只能确认标了「人工」的闸门、采纳演进。
+
+                <UIText message="supplement.routeDescription" />
               </p>
             </CardContent>
           </Card>
@@ -758,14 +775,15 @@ export function EngagementTab({ taskId, taskStatus }: { taskId: string; taskStat
       <Dialog open={pendingEvolution !== null} onOpenChange={(open) => !open && setPendingEvolution(null)}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>采纳演进：{pendingEvolution?.trigger}</DialogTitle>
+            <DialogTitle><UIText message="supplement.adoptEvolutionLabel" />{pendingEvolution?.trigger}</DialogTitle>
             <DialogDescription>
               {pendingEvolution ? evolutionEffect(pendingEvolution, mode, modeName) : ""}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button type="button" variant="outline" disabled={adopting} onClick={() => setPendingEvolution(null)}>
-              取消
+
+              <UIText message="screen.2cd0f3be8738a8" />
             </Button>
             <Button type="button" disabled={adopting} onClick={() => void adopt()}>
               {adopting ? <Loader2Icon className="animate-spin" data-icon="inline-start" /> : null}

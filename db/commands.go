@@ -57,7 +57,8 @@ func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN activity r ON r.id = (SELECT MIN(x.id) FROM activity x
+  WHERE x.exploration_id = u.exploration_id AND x.tool_use_id = u.tool_use_id AND x.kind = 'tool_result')
 `+where+`
 GROUP BY 1
 ORDER BY total DESC, tool ASC`, args...)
@@ -103,7 +104,8 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALESCE(u.detail,''),
        COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN activity r ON r.id = (SELECT MIN(x.id) FROM activity x
+  WHERE x.exploration_id = u.exploration_id AND x.tool_use_id = u.tool_use_id AND x.kind = 'tool_result')
 ` + where + `
 ORDER BY u.id DESC
 LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
@@ -207,14 +209,22 @@ func (d *DB) EnsureLLMRecordsTable() error {
 }
 
 // InsertLLMRecord stores one LLM call record.
+//
+// The error and raw-body columns carry captured wire bytes: a binary gateway
+// body, or a body clipped by the capture's byte cap, can hold an invalid UTF-8
+// sequence or a NUL. PostgreSQL rejects both in a text column (SQLSTATE 22021)
+// and the whole INSERT would fail, silently losing the record — the same reason
+// every other text sink in this package goes through utf8Clean. request_body and
+// response_body are re-serialized JSON today, but they are derived from the same
+// capture, so they get the same treatment.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
 	_, err := d.Exec(`
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
-		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
-		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+		r.Status, nullIfEmpty(utf8Clean(r.Error)), nullIfEmpty(utf8Clean(r.RequestBody)), nullIfEmpty(utf8Clean(r.ResponseBody)),
+		nullIfEmpty(utf8Clean(r.RawRequest)), nullIfEmpty(utf8Clean(r.RawResponse)))
 	return err
 }
 

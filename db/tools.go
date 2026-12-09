@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 )
@@ -32,7 +33,7 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
+	if len(bytes.TrimSpace(agents)) == 0 || string(bytes.TrimSpace(agents)) == "null" {
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
@@ -77,7 +78,7 @@ func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) e
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
+	if len(bytes.TrimSpace(agents)) == 0 || string(bytes.TrimSpace(agents)) == "null" {
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
@@ -158,9 +159,9 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 	if len(exec) == 0 {
 		exec = json.RawMessage("{}")
 	}
-	agents, _ := json.Marshal(t.Agents)
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
+	agents := json.RawMessage("[]")
+	if t.Agents != nil {
+		agents, _ = json.Marshal(t.Agents)
 	}
 	_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
@@ -180,9 +181,9 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 	if len(exec) == 0 {
 		exec = json.RawMessage("{}")
 	}
-	agents, _ := json.Marshal(t.Agents)
-	if len(agents) == 0 {
-		agents = json.RawMessage("[]")
+	agents := json.RawMessage("[]")
+	if t.Agents != nil {
+		agents, _ = json.Marshal(t.Agents)
 	}
 	_, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
@@ -222,11 +223,24 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	if len(agents) == 0 {
+	if len(bytes.TrimSpace(agents)) == 0 || string(bytes.TrimSpace(agents)) == "null" {
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)
 	return err
+}
+
+// MigrateToolAgentsNullV1 rewrites the legacy `agents='null'` JSONB scalar into
+// an empty array. A scalar breaks jsonb_array_elements_text in AgentBindingCounts.
+func (d *DB) MigrateToolAgentsNullV1() error {
+	const flag = "tool_agents_null_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE tools SET agents='[]'::jsonb WHERE jsonb_typeof(agents)='null'`); err != nil {
+		return err
+	}
+	return d.SetSetting(flag, "done")
 }

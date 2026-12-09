@@ -6,6 +6,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -156,6 +157,9 @@ var remoteExecVerbs = map[string]bool{
 	"ssh": true, "scp": true, "sftp": true, "rsync": true, "winrm": true,
 	"ansible": true, "psexec": true, "wmiexec": true, "sshpass": true,
 	"proxychains": true, "proxychains4": true,
+	// PuTTY 家族与 ssh / scp / sftp 同义：打的是远端主机，命令里的 ARTEX 字样不是打本机。
+	// （containerVerbs 里的 docker / podman / kubectl 不并进来：容器可 bind-mount 宿主机数据目录。）
+	"plink": true, "pscp": true, "psftp": true,
 }
 
 // otherClients 是「不是 ARTEX 自己的数据库/服务端」的客户端段首：即使连回环，打的也
@@ -234,22 +238,27 @@ func artexSelfScriptHit(scan ruleScan) (string, bool) {
 // shellTools 是入参里带着一条 shell 命令的工具（captureScripts 认的同一组名字）。只有它们的调用可能作用在
 // 远端主机上，「读远端凭据」的豁免才成立：Read / Write 这类工具读写的一定是本机文件，入参里就算多带一个远端
 // 样子的 command 字段（工具根本不看），也不能凭它豁免。
-var shellTools = map[string]bool{"Bash": true, "shell_open": true, "shell_send": true, "command": true, "script": true}
+var shellTools = map[string]bool{"Bash": true, "shell_open": true, "shell_send": true, "command": true, "script": true, "Monitor": true}
 
-// selfCommandText 取第 3 条规则要看的命令文本，字段按工具名定：shell_send 敲进终端的是 text，其余 shell 工具
-// 是 command（与 captureScripts 同一口径）。第二个返回值为 false 表示这不是 shell 工具——没有命令文本，也
-// 没有远端豁免。命令字段缺失或为空时退回整段原文。
+// selfCommandText 取第 3 条规则要看的命令文本，字段按工具名定：其余 shell 工具是 command（与
+// captureScripts 同一口径）；shell_send 取的是它实际写进终端的那股字节流（text、回车、hex 解出的
+// 字节、paste 拼起来，见 shellSendStream）——与解码值匹配面同源，规则在哪份文本上命中、锚点就看
+// 哪份文本，整条命令放 hex 时也一样。第二个返回值为 false 表示这不是 shell 工具——没有命令文本，也
+// 没有远端豁免。命令字段缺失或为空时退回整段原文（只在解析不出 JSON 时）。
 func selfCommandText(toolName string, input []byte) (string, bool) {
 	if !shellTools[toolName] {
 		return "", false
 	}
-	key := "command"
 	if toolName == "shell_send" {
-		key = "text"
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(input, &payload) == nil {
+			return shellSendStream(input), true
+		}
+		return string(input), true
 	}
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(input, &payload) == nil {
-		if raw, ok := payload[key]; ok {
+		if raw, ok := payload["command"]; ok {
 			var text string
 			if json.Unmarshal(raw, &text) == nil && strings.TrimSpace(text) != "" {
 				return text, true
@@ -350,9 +359,12 @@ func interpreterHead(head string) bool {
 // localPortAllowed 是本机端口的白名单：5432（PostgreSQL 默认）与 5433（ARTEX 实例）。
 func localPortAllowed(p string) bool { return p == "5432" || p == "5433" }
 
-// isLoopbackHost 判定主机名是否回环：localhost / 127.0.0.0-8 / ::1 / [::1] / ::。
+// isLoopbackHost 判定主机名是否回环：localhost / 127.0.0.0-8 / ::1 / [::1] / :: / 0.0.0.0 /
+// localhost. / 数字形态（2130706433、0x7f000001、0177.0.0.1）。
+// 与 taskprofile/remote.go 的 isLoopbackHost 同口径。
 func isLoopbackHost(h string) bool {
 	h = strings.Trim(strings.TrimSpace(h), "[]")
+	h = strings.TrimSuffix(h, ".")
 	if strings.EqualFold(h, "localhost") {
 		return true
 	}
@@ -360,9 +372,31 @@ func isLoopbackHost(h string) bool {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback()
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	// 数字形态的地址（2130706433、0x7f000001、0177.0.0.1）net.ParseIP 认不出，
+	// 但操作系统会解析成 127.0.0.1。按 fail-closed 判本机。
+	if isNumericHost(h) {
+		return true
 	}
 	return false
+}
+
+// isNumericHost 报告主机串是不是纯数字/十六进制形态（操作系统会解析成 IP）。
+func isNumericHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	if strings.HasPrefix(h, "0x") || strings.HasPrefix(h, "0X") {
+		_, err := strconv.ParseUint(h[2:], 16, 32)
+		return err == nil
+	}
+	for _, c := range h {
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return strings.Contains(h, ".") || len(h) > 0
 }
 
 // urlHasUserInfo 判断 URL 主体里是否带 user@host（带 user@ 一律不视为本机）。

@@ -81,7 +81,9 @@ RETURNING `+taskInterceptRuleCols,
 }
 
 // UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
-// by task_id so a rule can only be edited through its owning task).
+// by task_id so a rule can only be edited through its owning task). A missing
+// rule surfaces as sql.ErrNoRows so the HTTP layer can answer 404 instead of
+// leaking "no rows in result set" through a 500.
 func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
 	row := s.db.QueryRow(`
 UPDATE task_intercept_rules
@@ -102,10 +104,16 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 	return n > 0, nil
 }
 
-// ToggleTaskInterceptRule flips the enabled state of a task's rule.
-func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
-	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
-	return err
+// ToggleTaskInterceptRule flips the enabled state of a task's rule. The bool
+// reports whether a rule was actually updated, so the HTTP layer can answer 404
+// for an unknown rule instead of a fake {ok:true}.
+func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) (bool, error) {
+	res, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // insertTaskInterceptRules inserts task-level rules within the task-creation

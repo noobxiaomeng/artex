@@ -536,9 +536,10 @@ func TestTaskProfileDiffsMatrix(t *testing.T) {
 			t.Fatalf("diffs = %v，want [执行口径：标准 → 不拒答]", diffs)
 		}
 	})
-	t.Run("general→src 列四项与「移除 clown-src」，不含尾块与另两张禁用表", func(t *testing.T) {
+	t.Run("general→src 列四项，不含技能差异、尾块与另两张禁用表", func(t *testing.T) {
 		diffs := taskProfileDiffs(general, src, "standard", "standard")
-		// 2026-12-04 起通用档禁了 clown-src，换到 SRC 档会把它放出来，这一行要出现在换档告知里。
+		// Current definitions: general disables clown-src, SRC exposes it; show
+		// that actual change while keeping the other tables out of this diff.
 		for _, want := range []string{"低危闸", "范围外地址动作", "读失败动作", "提示词变体", "禁用技能：移除 clown-src"} {
 			if !diffsContain(diffs, want) {
 				t.Fatalf("缺 %q：%v", want, diffs)
@@ -550,10 +551,17 @@ func TestTaskProfileDiffsMatrix(t *testing.T) {
 			}
 		}
 	})
-	t.Run("src→general 列「禁用技能：新增 clown-src」", func(t *testing.T) {
+	t.Run("src→general 不涉及技能差异", func(t *testing.T) {
 		diffs := taskProfileDiffs(src, general, "standard", "standard")
 		if !diffsContain(diffs, "禁用技能：新增 clown-src") {
-			t.Fatalf("src→general 应列出「禁用技能：新增 clown-src」：%v", diffs)
+			t.Fatalf("src→general 应列出当前档位新增的 clown-src 禁用：%v", diffs)
+		}
+	})
+	t.Run("general→redteam 列「禁用技能：新增 fofa-src」", func(t *testing.T) {
+		diffs := taskProfileDiffs(general, redteam, "standard", "standard")
+		// 红队档是唯一有技能禁用项的档位（disabled_skills: [fofa-src]），换档告知必须列出来。
+		if !diffsContain(diffs, "禁用技能：新增 fofa-src") {
+			t.Fatalf("general→redteam 应列出「禁用技能：新增 fofa-src」：%v", diffs)
 		}
 	})
 	t.Run("只取证规则类的开与关要列出来", func(t *testing.T) {
@@ -826,7 +834,7 @@ func TestProfileSwitchOverridesStaleExecRuntime(t *testing.T) {
 // TestProfileSwitchRebuildFailureParksTask 复核问题 3：换到更严的档（general→redteam）后按库
 // 重建 Runtime 失败（快照坏掉）时，不许只记一行日志就 return —— 任务必须被停掉，落成与启动
 // 判点同一形态的持久暂停，否则这一轮 worker 继续用 ctx 上那份更宽的 general Runtime 跑
-// （比红队档多放行 fofa-src 与 burp/fofa/snoweyes；clown-src 两档都禁），与「换到更严的档
+// （比红队档多放行 fofa-src 与 burp/fofa/snoweyes），与「换到更严的档
 // 不会变宽」相反。
 func TestProfileSwitchRebuildFailureParksTask(t *testing.T) {
 	m := profileContextTestManager(t)

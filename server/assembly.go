@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"path/filepath"
@@ -24,7 +23,7 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
@@ -115,9 +114,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				// 连接走进程级池：同一 MCP 在进程内只 spawn 一次，被所有 run 复用。
-				// 返回的 cl.Close() 是空操作（生命周期归池），所以这里仍然可以
-				// 安全地 append 到 closers —— cleanup 不会真的关掉共享连接。
+				// 连接走进程级池；connectMCP 读取 ctx 上的沙箱目标与工作目录。
 				cl, err := mcpPoolGlobal.acquire(ctx, m)
 				if err != nil {
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
@@ -141,7 +138,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					// it opt-in so a normal browser MCP session does not unexpectedly send
 					// image payloads to the model or consume extra tokens.
 					if m.Name == browserMCPName && isBrowserScreenshotTool(t.Name()) &&
-						(agentKey != "reporter" || !pg.GetBool(settingBrowserScreenshot, false)) {
+						(agentKey != "reporter" || !pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot)) {
 						continue
 					}
 					extra = append(extra, t)
@@ -309,17 +306,20 @@ func seedPrompts(pg *db.DB) {
 // flag and, if kept, wrapped so the model sees the DB-overridden description/schema
 // and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	// The SDK reads this source for every new model subprocess, so settings
+	// changes apply without restarting or rebuilding existing agents.
+	agent.InstallResourceGuard(func() actool.Limits { return toolguardLimits(pg) })
+	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) }
 	agent.EvidenceVerifyModeFn = func() agent.EvidenceVerifyMode { return evidenceVerifyMode(pg) }
 	agent.IdleStopConfigFn = func() agent.IdleStopConfig { return idleStopConfig(pg) }
 	wireWriteBackClock(pg)
-	agent.IntelligenceEnabled = func() bool { return pg.GetBool(db.SettingTaskIntelligence, false) }
+	agent.IntelligenceEnabled = func() bool { return pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) }
 	agent.IntelligenceQuery = func(ctx context.Context, f db.IntelligenceFilter) (*db.IntelligencePage, error) {
 		return pg.ListIntelligence(ctx, f)
 	}
 	agent.IntelligenceRecord = func(ctx context.Context, taskID, nodeID int64, worker string, input db.IntelligenceInput) (int64, error) {
-		if !pg.GetBool(db.SettingTaskIntelligence, false) {
-			return 0, fmt.Errorf("任务情报自动记录已关闭")
+		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
+			return 0, agent.IntelligenceBusinessError{Msg: "任务情报自动记录已关闭"}
 		}
 		item, err := pg.RecordIntelligence(ctx, taskID, nodeID, worker, input)
 		if err != nil {

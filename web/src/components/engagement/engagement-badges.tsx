@@ -13,6 +13,7 @@ import {
   TrophyIcon,
 } from "lucide-react";
 
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { BOX_META, type BoxMeta, CATEGORY_META, EXPOSURE_META } from "@/lib/engagement-meta";
 import type { EngagementBox, EngagementCategory, EngagementExposure } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -51,16 +52,18 @@ function BoxBadgeBody({ box, className }: { box: BoxLike; className?: string }) 
 }
 
 export function BoxBadge({ box, className }: { box: EngagementBox; className?: string }) {
-  return <BoxBadgeBody box={BOX_META[box]} className={className} />;
+  const { ui } = useUITranslation();
+  return <BoxBadgeBody box={{ ...BOX_META[box], label: ui(`engagement.box.${box}`), description: ui(`engagement.box.${box}Description`) }} className={className} />;
 }
 
 /** 盒型流转：起点 == 终点时只显示一个徽章，避免「白加黑 → 白加黑」这种噪音。 */
 export function BoxFlow({ from, to, className }: { from: EngagementBox; to: EngagementBox; className?: string }) {
+  const { ui } = useUITranslation();
   if (from === to) {
     return (
       <span className={cn("inline-flex items-center gap-1", className)}>
         <BoxBadge box={from} />
-        <span className="text-[10px] text-muted-foreground">稳态</span>
+        <span className="text-[10px] text-muted-foreground">{ui("engagement.stable")}</span>
       </span>
     );
   }
@@ -74,6 +77,7 @@ export function BoxFlow({ from, to, className }: { from: EngagementBox; to: Enga
 }
 
 export function ExposureBadge({ exposure, className }: { exposure: EngagementExposure; className?: string }) {
+  const { ui } = useUITranslation();
   const meta = EXPOSURE_META[exposure];
   return (
     <span
@@ -82,14 +86,15 @@ export function ExposureBadge({ exposure, className }: { exposure: EngagementExp
         meta.tone,
         className,
       )}
-      title={meta.hint}
+      title={ui(`engagement.exposure.${exposure}Hint`)}
     >
-      {meta.label}
+      {ui(`engagement.exposure.${exposure}`)}
     </span>
   );
 }
 
 export function CategoryBadge({ category, className }: { category: EngagementCategory; className?: string }) {
+  const { ui } = useUITranslation();
   const meta = CATEGORY_META[category];
   return (
     <span
@@ -99,7 +104,7 @@ export function CategoryBadge({ category, className }: { category: EngagementCat
         className,
       )}
     >
-      {meta.label}
+      {ui(`engagement.category.${category}`)}
     </span>
   );
 }

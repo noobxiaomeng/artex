@@ -1,13 +1,15 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
-import { POC_CATEGORY_LABEL, pocCategoryLabel, pocNeedsReview, pocSeverity } from "@/lib/poc-meta";
+import { useUITranslation } from "@/i18n/use-ui-translation";
+import { pocCategoryDisplay, pocNeedsReview, pocSeverityDisplay } from "@/lib/poc-meta";
 import type { Poc } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** 严重度徽章：未标注不上色；认不出的等级原样显示。 */
 export function PocSeverityBadge({ severity, className }: { severity: string; className?: string }) {
-  const meta = pocSeverity(severity);
+  const { ui } = useUITranslation();
+  const meta = pocSeverityDisplay(severity, ui);
   return (
     <Badge variant="outline" className={cn("font-normal", meta.className, className)}>
       {meta.label}
@@ -17,13 +19,15 @@ export function PocSeverityBadge({ severity, className }: { severity: string; cl
 
 /** 类别徽章：信息收集 / 验证 / 利用 / 未分类。利用类上警示色——档位按它决定给不给模型看。 */
 export function PocCategoryBadge({ category, className }: { category: string; className?: string }) {
-  const label = pocCategoryLabel(category);
+  const { ui } = useUITranslation();
+  const label = pocCategoryDisplay(category, ui);
+  const isExploit = category.trim().toLowerCase() === "exploit";
   return (
     <Badge
       variant="outline"
       className={cn(
         "font-normal",
-        label === POC_CATEGORY_LABEL.exploit && "border-red-500/40 text-red-700 dark:text-red-400",
+        isExploit && "border-red-500/40 text-red-700 dark:text-red-400",
         className,
       )}
     >
@@ -43,11 +47,12 @@ export function PocStateBadges({
   poc: Pick<Poc, "verified" | "enabled" | "source">;
   className?: string;
 }) {
+  const { ui } = useUITranslation();
   return (
     <>
       {poc.verified ? (
         <Badge variant="secondary" className={cn("font-normal", className)}>
-          已验证
+          {ui("poc.verified")}
         </Badge>
       ) : null}
       {pocNeedsReview(poc) ? (
@@ -55,12 +60,12 @@ export function PocStateBadges({
           variant="outline"
           className={cn("border-amber-500/40 font-normal text-amber-700 dark:text-amber-400", className)}
         >
-          未验证
+          {ui("poc.unverified")}
         </Badge>
       ) : null}
       {poc.enabled ? null : (
         <Badge variant="outline" className={cn("font-normal text-muted-foreground", className)}>
-          已停用
+          {ui("poc.disabled")}
         </Badge>
       )}
     </>

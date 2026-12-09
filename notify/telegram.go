@@ -113,9 +113,18 @@ func telegramHTML(m Message) (string, int) {
 		if m.HomeURL != "" {
 			footer = fmt.Sprintf("\n\n<a href=\"%s\">在平台中查看全部</a>", telegramEscapeAttr(m.HomeURL))
 		}
-		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
-			return telegramBatchLine(it, idx+1)
+		kept := packItemCount(m.Items, telegramTextLimit, 0, "", runeSize, func(it Item, idx int) string {
+			return "\n" + telegramEscape(telegramBatchLine(it, idx+1))
 		})
+		// Measure the final title as well; an unusually long window/title must not
+		// push the last counted item past Telegram's hard character limit.
+		for kept > 1 {
+			title := "<b>" + telegramEscape(telegramBatchTitle(m, m.Items[:kept], len(m.Items))) + "</b>"
+			if runeSize(title)+runeSize(footer)+telegramBatchBodySize(m.Items[:kept]) <= telegramTextLimit {
+				break
+			}
+			kept--
+		}
 		items := m.Items[:kept]
 		b.Reset()
 		b.WriteString("<b>" + telegramEscape(telegramBatchTitle(m, items, len(m.Items))) + "</b>")
@@ -146,6 +155,15 @@ func telegramHTML(m Message) (string, int) {
 		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">查看详情</a>", telegramEscapeAttr(it.DetailURL)))
 	}
 	return TruncateHTML(b.String(), telegramTextLimit), 1
+}
+
+// telegramBatchBodySize measures exactly what telegramHTML writes for these items.
+func telegramBatchBodySize(items []Item) int {
+	n := 0
+	for i, item := range items {
+		n += runeSize("\n" + telegramEscape(telegramBatchLine(item, i+1)))
+	}
+	return n
 }
 
 // telegramReservedRunes 预留给消息标题与可能出现的截断提示（按字符计）。

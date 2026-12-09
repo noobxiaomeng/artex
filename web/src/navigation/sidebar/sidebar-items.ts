@@ -3,6 +3,7 @@ import {
   Ban,
   BellRing,
   Bot,
+  Box,
   Brain,
   Bug,
   CalendarClock,
@@ -105,8 +106,23 @@ export const sidebarItems: NavGroup[] = [
       { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },
       { id: "asset-intercept", title: "资产拦截", url: "/system/intercept/assets", icon: Ban },
       { id: "approvals", title: "审批记录", url: "/system/intercept/approvals", icon: ClipboardList },
+      { id: "sandbox", title: "沙箱容器", url: "/system/sandbox", icon: Box },
+      { id: "proxy", title: "代理与出口", url: "/system/proxy", icon: Radio },
       { id: "logs", title: "日志", url: "/system/logs", icon: ScrollText },
       { id: "settings", title: "系统配置", url: "/system/settings", icon: Settings2 },
     ],
   },
 ];
+
+// Rebuild display labels when the active language changes; IDs and URLs stay stable.
+export function getSidebarItems(t: (key: string) => string): NavGroup[] {
+  return sidebarItems.map((group) => ({
+    ...group,
+    label: t(group.id === 1 ? "nav.features" : "nav.system"),
+    items: group.items.map((item) => ({
+      ...item,
+      title: t(`nav.${item.id}`),
+      ...(item.subItems ? { subItems: item.subItems.map((sub) => ({ ...sub, title: t(`nav.${sub.id}`) })) } : {}),
+    })),
+  }));
+}

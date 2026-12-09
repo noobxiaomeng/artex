@@ -8,7 +8,7 @@ import (
 
 // RecordFinding 落库必须把 provenance 三列（llm_profile/task_mode/src_rules_sha）
 // 按 RecordFindingInput 入参写入；空入参写空串、不报错——metrics by_model/by_mode
-// 的 HAVING <> '' 会跳过空维度（宁空勿错），这里锁住"按入参原样落库"的契约。
+// 的 HAVING <> ” 会跳过空维度（宁空勿错），这里锁住"按入参原样落库"的契约。
 func TestRecordFindingProvenanceColumns(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
@@ -21,11 +21,11 @@ func TestRecordFindingProvenanceColumns(t *testing.T) {
 	rulesSHA := hex.EncodeToString(sum[:])
 
 	cases := []struct {
-		name       string
-		input      RecordFindingInput
-		wantProf   string
-		wantMode   string
-		wantSHA    string
+		name     string
+		input    RecordFindingInput
+		wantProf string
+		wantMode string
+		wantSHA  string
 	}{
 		{
 			name:     "三列非空按入参写入",

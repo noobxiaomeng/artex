@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -29,11 +31,11 @@ import (
 const plannerRunBudget = 30 * time.Minute
 
 type Planner struct {
-	findingRecorder   FindingRecorder
-	autoReview        func(findingID int64)     // server 注入：finding 落库后触发自动复核
-	srcRulesFn        func() string             // server 注入：SRC 收录标准（每轮读）
-	srcLowGateFn      func() bool               // server 注入：SRC 档低危上报闸（每轮读）
-	gateEventFn       func(db.FindingGateEvent) // server 注入：report_finding 闸门遥测（nil=关）
+	findingRecorder FindingRecorder
+	autoReview      func(findingID int64)     // server 注入：finding 落库后触发自动复核
+	srcRulesFn      func() string             // server 注入：SRC 收录标准（每轮读）
+	srcLowGateFn    func() bool               // server 注入：SRC 档低危上报闸（每轮读）
+	gateEventFn     func(db.FindingGateEvent) // server 注入：report_finding 闸门遥测（nil=关）
 	// finding provenance 三元组（server 装配时注入，Plan 转发给每轮的 ToolSet）：
 	// llm_profile 名 / 任务 mode / SRC 规则 sha256；空串=拿不到准值。
 	llmProfile        string
@@ -443,10 +445,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
-	// 关闭覆盖统计时剔除 list_untested_assets；范围登记仍可用。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	// 覆盖统计与任务归属按本地逻辑保留，工具默认集走上游的 guardedDefaultTools。
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), guardedDefaultTools()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	ctx = WithDomainTools(ctx, tsx.DropCoverageTools(tsx.AllDomainTools()))
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
@@ -460,9 +466,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + finalRoundWords(tc)
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
-	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(ctx, goal, p.workDir, taskDir)
 	sysBody += skillUsageDiscipline()
 	if p.srcRulesFn != nil {
@@ -481,9 +484,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在任务到点时进收尾
 	// (因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, plannerRunBudget)
-	settle := wrapupSettlement("planner", nil)
+	settle := wrapupSettlement("planner", settlementDisabledShellTools)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, clamped)
+		settle = wrapupSettlementForTask("planner", settlementDisabledShellTools, clamped)
 	}
 	proxyAddr := p.proxyAddr
 	if p.proxyAddrFn != nil {
@@ -491,6 +494,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 联网工具不在 CoreTool 列表里，只能按档在这里关（见 agent/profile_filter.go）。
 	net := sessionNetToolsFor(ctx, p.webSearch)
+	webFetchProxy := proxyAddr
+	if p.proxyCACert != "" && proxyAddr != "" && taskID > 0 {
+		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, traffic.SourceIdentity{
+			Scope:   "task",
+			OwnerID: strconv.FormatInt(taskID, 10),
+		})
+	}
 	opts := agentcore.Options{
 		Provider:          p.prov,
 		SystemPrompt:      system,
@@ -500,10 +510,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		UnlockSet:         def.Unlock,
 		PermissionMode:    permission.ModeBypass,
 		Hooks:             TaskHooksFrom(ctx),
-		EnableWebFetch:    net.AllowWebFetch,                           // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchUserAgent: webFetchUA(),                                // 出站 UA 永不携带工具标识（防指纹封禁）
+		EnableWebFetch:    net.AllowWebFetch,        // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
+		WebFetchUserAgent: webFetchUA(),             // 出站 UA 永不携带工具标识（防指纹封禁）
 		RefusalGuard:      RefusalGuardFromCtx(ctx), // 拒答探针：按执行口径生成；standard=纠偏→二连拒→ReasonRefused，no_refusal 放宽到三连拒（防空事实静默停摆）
-		WebFetchProxy:     proxyAddr,
+		WebFetchProxy:     webFetchProxy,
 		WebFetchCACert:    p.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
@@ -512,9 +522,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:            proxyEnv(proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		BashBaseEnv:        shellBaseEnv(),                     // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
-		WorkingDir:         taskDir,                            // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:            proxyEnv(webFetchProxy, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
+		BashBaseEnv:        shellBaseEnv(),                         // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
+		WorkingDir:         taskDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:      cmdOutDir(taskDir),
 		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:        maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
@@ -549,6 +559,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 	}
 	input := plannerRoundInput(tc.Final, lead, situational, renderPlannerTodos(opts.Todos.List()))
+	// 阶段状态在态势之后、最高 recency 的硬约束之前；终局轮不追加。
+	if s := engagementStatus(ctx); s != "" && !tc.Final {
+		input += "\n\n" + s
+	}
 	// 连续空轮的硬指令（引擎经 ctx 带来连续了几轮）：追加在本轮输入末尾。终局那一轮只判目标，不追加。
 	if streak := plannerEmptyStreak(ctx); streak > 0 && !tc.Final {
 		input += "\n\n" + plannerEmptyDirective(streak, hasTool(tools, "conclude_no_high_impact"))

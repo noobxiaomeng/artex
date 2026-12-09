@@ -806,6 +806,13 @@ func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
 	return n, err
 }
 
+// CountByKind counts this exploration's nodes of a kind with a real SQL COUNT
+// (not the length of a capped ListByKind window) — graph_overview's facts /
+// findings_total must stay exact past the list cap.
+func (s *ExplorationStore) CountByKind(kind string) (int, error) {
+	return s.countByKindFiltered(kind, "")
+}
+
 // CountFinishedIntents counts this exploration's intents in a terminal explored
 // state (done/blocked/exhausted) — graph_overview's done_intents_total, so the planner
 // knows recent_done_intents (capped at a recent window) is a truncated view and
@@ -1553,6 +1560,49 @@ FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, 
 	return out, cursor, rows.Err()
 }
 
+// ActivityFinalOutput returns the work's conclusion: its newest 'result' row, or —
+// only when the work never produced one — its newest 'text' row. Reading from the
+// newest end is what makes this right for long runs (a run's terminal result sits
+// past any fixed-size head window). 'result' is preferred over 'text' regardless of
+// id order: after a worker writes its terminal result, the engine's scout pre-checks
+// still emit 'text' rows on the same node with larger ids — picking the largest id
+// would hand back a PoC summary instead of the worker's conclusion. nil when the
+// work has no output at all.
+func (s *ExplorationStore) ActivityFinalOutput(nodeID int64) (*Activity, error) {
+	var a Activity
+	err := s.db.QueryRow(`SELECT `+traceCols+`
+FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('result','text')
+ORDER BY (kind='result') DESC, id DESC LIMIT 1`, s.expID, nodeID).
+		Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// ActivityFinalOutputForTerminalIntent is the inherited variant: same result-first,
+// newest-first read, gated on the source intent still being terminal in the same statement.
+func (s *ExplorationStore) ActivityFinalOutputForTerminalIntent(nodeID int64) (*Activity, error) {
+	var a Activity
+	err := s.db.QueryRow(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
+FROM activity a
+JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+WHERE a.exploration_id=$1 AND a.node_id=$2 AND a.kind IN ('result','text')
+  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
+ORDER BY (a.kind='result') DESC, a.id DESC LIMIT 1`, s.expID, nodeID).
+		Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 // ActivityListForTerminalIntent is the inherited, incremental-read boundary.
 // The intent state check and activity read happen in one statement so a source
 // intent reopened between API-level checks cannot expose its new in-flight trace.
@@ -1808,44 +1858,65 @@ func scanTrace(rows *sql.Rows) ([]Activity, error) {
 	return out, rows.Err()
 }
 
+// reverseActivities flips a newest-first window into the ascending-by-id order the
+// trace tools have always returned.
+func reverseActivities(in []Activity) []Activity {
+	for i, j := 0, len(in)-1; i < j; i, j = i+1, j-1 {
+		in[i], in[j] = in[j], in[i]
+	}
+	return in
+}
+
 const traceCols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,'')`
 
 // ActivityTrace lists one work's steps (by intent/node id) for the trace tools:
 // summaries only (detail is lazy — fetch via ActivityByIDs). thinking/usage rows
 // are dropped so the caller sees the work's actions + observations, not the
 // model's internal reasoning or token-accounting noise.
+// The window is taken from the NEWEST end (ORDER BY id DESC LIMIT n) and reversed
+// before returning: a long run's most recent steps are the ones worth seeing, and
+// a head window would drop exactly them. Returned order stays ascending by id.
 func (s *ExplorationStore) ActivityTrace(nodeID int64, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
 	rows, err := s.db.Query(`SELECT `+traceCols+`
 FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
+ORDER BY id DESC LIMIT $3`, s.expID, nodeID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanTrace(rows)
+	out, err := scanTrace(rows)
+	if err != nil {
+		return nil, err
+	}
+	return reverseActivities(out), nil
 }
 
 // ActivityTraceForTerminalIntent returns one inherited work trace only while its
-// source intent is still terminal at query time.
+// source intent is still terminal at query time. Like ActivityTrace it takes the
+// newest window and returns it in ascending order.
 func (s *ExplorationStore) ActivityTraceForTerminalIntent(nodeID int64, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
-	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	ORDER BY a.id LIMIT $3`, s.expID, nodeID, limit)
+FROM activity a
+JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
+  AND n.state IN ('done','blocked','exhausted','stopped')
+  AND a.kind NOT IN ('thinking','usage')
+ORDER BY a.id DESC LIMIT $3`, s.expID, nodeID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanTrace(rows)
+	out, err := scanTrace(rows)
+	if err != nil {
+		return nil, err
+	}
+	return reverseActivities(out), nil
 }
 
 // ActivityTraceSearch finds steps whose summary OR detail matches q

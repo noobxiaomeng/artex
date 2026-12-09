@@ -125,7 +125,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal("review lost current parameters")
 	}
 
-	rows, err := d.ListTaskIntercepts(taskID)
+	rows, err := d.ListTaskIntercepts(taskID, db.PendingInterceptListCap)
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("rows=%d err=%v", len(rows), err)
 	}

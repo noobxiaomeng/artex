@@ -32,7 +32,6 @@ var sectionAliases = map[string]string{
 }
 
 var (
-	headingRe   = regexp.MustCompile(`^(#{1,6})\s*(.*?)\s*#*\s*$`)
 	numberingRe = regexp.MustCompile(`^(?:[0-9一二三四五六七八九十百]+[.、．:：)）]|[（(][0-9一二三四五六七八九十]+[)）]|第[0-9一二三四五六七八九十]+[章节部分])\s*`)
 	parenRe     = regexp.MustCompile(`[（(][^（）()]*[)）]`)
 	noiseRe     = regexp.MustCompile(`[\s*_:：，,。.!！?？\-—―~～]+`)
@@ -42,15 +41,52 @@ var (
 	inlineRe    = regexp.MustCompile("!(\\[[^\\]]*\\])\\([^)]*\\)|`([^`]+)`|\\*\\*([^*]+)\\*\\*|\\[([^\\]]+)\\]\\([^)]*\\)")
 )
 
-// SplitSections 按二级标题拆章节。一级标题当文档标题、不认识的章节都不收录；代码块里的 # 行不算标题。
-// 同一章节出现两次，内容是从第一处到下一个二级标题之前的全部原文。
+// headingAt 判断一行（已 TrimSpace）是不是 Markdown 标题，返回层级与标题正文。
+// 只把「# 后紧跟 ASCII 标识符字符」的写法当正文（`#include`、`#hashtag`、`#!/bin/sh`），
+// 其余都算标题——包括 `##复现步骤`、`##概述` 这类 # 后不带空格的 CJK 标题（模型写中文
+// 报告时经常省略空格）。把 CJK 标题当正文会让它下面的内容并进上一章节，复现段被截断。
+func headingAt(line string) (level int, text string, ok bool) {
+	i := 0
+	for i < len(line) && line[i] == '#' {
+		i++
+	}
+	if i == 0 || i > 6 {
+		return 0, "", false
+	}
+	rest := line[i:]
+	if rest != "" {
+		switch c := rest[0]; {
+		case c == '!' || c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'):
+			return 0, "", false
+		}
+	}
+	text = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(rest), "#"))
+	return i, text, true
+}
+
+func isHeadingLine(line string) bool {
+	_, _, ok := headingAt(line)
+	return ok
+}
+
+// SplitSections 按二级标题拆章节。一级标题当文档标题；不认识的章节名不单列（它下面的正文并进
+// 上一个已识别章节，不丢内容）；代码块里的 # 行不算标题。# 后不带空格的 CJK 标题（「##复现步骤」）照常算标题。
+// 同一章节出现两次（同义标题也算同一章节），按出现顺序用空行追加：先「概述」写提要、
+// 再「漏洞描述」写详细内容是最常见的写法，只留第一处会把细节丢掉；后出现的空章节
+// 不会把前面的内容顶掉。
 func SplitSections(md string) Sections {
 	out := Sections{}
 	current := ""
 	var buf strings.Builder
 	flush := func() {
 		if current != "" {
-			out[current] = strings.TrimSpace(buf.String())
+			if text := strings.TrimSpace(buf.String()); text != "" {
+				if prev := out[current]; prev != "" {
+					out[current] = prev + "\n\n" + text
+				} else {
+					out[current] = text
+				}
+			}
 		}
 		buf.Reset()
 	}
@@ -63,10 +99,14 @@ func SplitSections(md string) Sections {
 			}
 		} else if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			fence = trimmed[:3]
-		} else if m := headingRe.FindStringSubmatch(trimmed); m != nil && len(m[1]) <= 2 {
-			flush()
-			current = canonicalSection(m[2])
-			continue
+		} else if level, title, ok := headingAt(trimmed); ok && level <= 2 {
+			// 认不出的 1/2 级标题（「## 前置条件」这类表外写法）不清空 current：
+			// 它只是正文的一部分，丢正文会让「漏洞复现」被静默截断却仍判 Ready。
+			if next := canonicalSection(title); next != "" {
+				flush()
+				current = next
+				continue
+			}
 		}
 		if current != "" {
 			buf.WriteString(line)
@@ -125,9 +165,9 @@ func ParseBlocks(md string) []Block {
 				next++
 			}
 			out = append(out, Block{Kind: "code", Language: lang, Text: strings.Join(code, "\n")})
-		case headingRe.MatchString(t):
-			m := headingRe.FindStringSubmatch(t)
-			out = append(out, Block{Kind: "h", Level: len(m[1]), Text: InlineText(m[2])})
+		case isHeadingLine(t):
+			level, text, _ := headingAt(t)
+			out = append(out, Block{Kind: "h", Level: level, Text: InlineText(text)})
 			next = i + 1
 		case strings.HasPrefix(t, ">"):
 			var quoted []string
@@ -185,7 +225,7 @@ func parseParagraph(lines []string, start int) (string, int) {
 	i := start
 	for ; i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
-		if t == "" || headingRe.MatchString(t) || bulletRe.MatchString(t) || orderedRe.MatchString(t) ||
+		if t == "" || isHeadingLine(t) || bulletRe.MatchString(t) || orderedRe.MatchString(t) ||
 			strings.HasPrefix(t, ">") || strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
 			break
 		}
@@ -207,7 +247,7 @@ func parseList(lines []string, start int, item, other *regexp.Regexp) ([]string,
 		i++
 		for i < len(lines) && (strings.HasPrefix(lines[i], " ") || strings.HasPrefix(lines[i], "\t")) {
 			sub := strings.TrimSpace(lines[i])
-			if sub == "" || item.MatchString(sub) || other.MatchString(sub) || headingRe.MatchString(sub) || strings.HasPrefix(sub, "```") || strings.HasPrefix(sub, ">") {
+			if sub == "" || item.MatchString(sub) || other.MatchString(sub) || isHeadingLine(sub) || strings.HasPrefix(sub, "```") || strings.HasPrefix(sub, ">") {
 				break
 			}
 			parts = append(parts, sub)

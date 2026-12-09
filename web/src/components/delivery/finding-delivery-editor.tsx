@@ -19,7 +19,10 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { type DraftInitState, EMPTY_DRAFT_INIT, shouldInitDraft } from "@/lib/delivery-draft";
+import { reproductionReplayId, reproductionTrafficId } from "@/lib/reproduction-refs";
 import type { FindingDeliveryResponse, FindingReproduction, ReproductionStep } from "@/lib/types";
+import { UIText } from "@/i18n/ui-text";
 
 type SectionKey = "hazard" | "description" | "reproduction" | "remediation";
 
@@ -47,8 +50,9 @@ function draftStep(step: ReproductionStep): StepDraft {
     proves: step.proves,
     request: step.request ?? "",
     response: step.response ?? "",
-    traffic_id: step.traffic ? step.traffic.binding_id : step.traffic_id,
-    replay_id: step.replay ? step.replay.id : step.replay_id,
+    // 写侧只认快照 source_traffic_id，不认绑定表主键 binding_id。
+    traffic_id: reproductionTrafficId(step),
+    replay_id: reproductionReplayId(step),
     bound: step.traffic ? `流量包 ${step.traffic.method} ${step.traffic.url}` : undefined,
   };
 }
@@ -99,9 +103,15 @@ export function FindingDeliveryEditor({
   const [steps, setSteps] = React.useState<StepDraft[]>([]);
   const [saving, setSaving] = React.useState(false);
 
-  // 每次打开都从服务端的现状起稿：有人工覆盖用覆盖，否则用推导出来的内容。
+  // 同一次打开会话中，父组件 reload 不得覆盖用户尚未保存的草稿。
+  const draftInit = React.useRef<DraftInitState>(EMPTY_DRAFT_INIT);
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      draftInit.current = EMPTY_DRAFT_INIT;
+      return;
+    }
+    if (!shouldInitDraft(draftInit.current, open, data != null || reproduction != null)) return;
+    draftInit.current = { open: true, hadData: data != null || reproduction != null };
     const delivery = data?.delivery;
     const override = data?.override;
     setTitle(override?.title ?? delivery?.title ?? "");
@@ -198,21 +208,23 @@ export function FindingDeliveryEditor({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <PencilIcon className="size-4" />
-            编辑交付内容
+
+            <UIText message="supplement.editDeliveryContent" />
           </DialogTitle>
           <DialogDescription>
-            五段内容会进入漏洞详情与交付报告；留空的段回到自动推导的内容，五段全空就是撤销人工覆盖。
+
+            <UIText message="supplement.deliveryEditorDescription" />
           </DialogDescription>
         </DialogHeader>
 
         <FieldGroup>
           <Field>
-            <FieldLabel>漏洞标题</FieldLabel>
+            <FieldLabel><UIText message="supplement.vulnerabilityTitle" /></FieldLabel>
             <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="留空则用漏洞名" />
           </Field>
           {(Object.keys(SECTION_LABEL) as SectionKey[]).map((key) => (
             <Field key={key}>
-              <FieldLabel>{SECTION_LABEL[key]}（支持 Markdown）</FieldLabel>
+              <FieldLabel>{SECTION_LABEL[key]}<UIText message="supplement.markdownSupported" /></FieldLabel>
               <Textarea
                 className="min-h-20"
                 value={sections[key]}
@@ -223,7 +235,7 @@ export function FindingDeliveryEditor({
 
           <Separator />
           <div className="flex items-center justify-between">
-            <div className="text-sm font-medium">结构化复现步骤</div>
+            <div className="text-sm font-medium"><UIText message="supplement.structuredReproductionSteps" /></div>
             <Button
               type="button"
               size="sm"
@@ -231,11 +243,12 @@ export function FindingDeliveryEditor({
               onClick={() => setSteps((current) => [...current, emptyStep()])}
             >
               <PlusIcon data-icon="inline-start" />
-              添加步骤
+
+              <UIText message="supplement.addStep" />
             </Button>
           </div>
           <Field>
-            <FieldLabel>入口点</FieldLabel>
+            <FieldLabel><UIText message="supplement.entryPoint" /></FieldLabel>
             <Input
               value={entryPoint}
               onChange={(event) => setEntryPoint(event.target.value)}
@@ -244,7 +257,7 @@ export function FindingDeliveryEditor({
             />
           </Field>
           <Field>
-            <FieldLabel>前置条件（一行一条）</FieldLabel>
+            <FieldLabel><UIText message="supplement.prerequisitesOnePerLine" /></FieldLabel>
             <Textarea
               className="min-h-16"
               value={prerequisites}
@@ -258,10 +271,12 @@ export function FindingDeliveryEditor({
             <div key={index} className="rounded-lg border p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold">
-                  步骤 {index + 1}
+
+                  <UIText message="screen.4ec7d4554df93e" /> {index + 1}
                   {step.bound ? (
                     <span className="ml-2 font-normal font-mono text-[10px] text-muted-foreground">
-                      已绑定 {step.bound}
+
+                      <UIText message="screen.f70c0007f30ff7" /> {step.bound}
                     </span>
                   ) : null}
                 </span>
@@ -278,14 +293,14 @@ export function FindingDeliveryEditor({
               <div className="mt-2 grid gap-2">
                 <div className="grid gap-2 sm:grid-cols-2">
                   <Field>
-                    <FieldLabel className="text-xs">这一步做什么 / 预期结果</FieldLabel>
+                    <FieldLabel className="text-xs"><UIText message="supplement.stepExpected" /></FieldLabel>
                     <Input
                       value={step.expected}
                       onChange={(event) => updateStep(index, { expected: event.target.value })}
                     />
                   </Field>
                   <Field>
-                    <FieldLabel className="text-xs">证明什么</FieldLabel>
+                    <FieldLabel className="text-xs"><UIText message="supplement.stepProves" /></FieldLabel>
                     <Input
                       value={step.proves}
                       onChange={(event) => updateStep(index, { proves: event.target.value })}
@@ -293,7 +308,7 @@ export function FindingDeliveryEditor({
                   </Field>
                 </div>
                 <Field>
-                  <FieldLabel className="text-xs">请求报文（逐字）</FieldLabel>
+                  <FieldLabel className="text-xs"><UIText message="supplement.requestPacketVerbatim" /></FieldLabel>
                   <Textarea
                     className="min-h-24 font-mono text-xs"
                     value={step.request}
@@ -302,7 +317,7 @@ export function FindingDeliveryEditor({
                   />
                 </Field>
                 <Field>
-                  <FieldLabel className="text-xs">响应报文</FieldLabel>
+                  <FieldLabel className="text-xs"><UIText message="supplement.responsePacket" /></FieldLabel>
                   <Textarea
                     className="min-h-24 font-mono text-xs"
                     value={step.response}
@@ -313,7 +328,7 @@ export function FindingDeliveryEditor({
               </div>
             </div>
           ))}
-          <FieldDescription>报告生成时按「复现」那一段排版；结构化步骤用于详情页的分步展示与就绪度。</FieldDescription>
+          <FieldDescription><UIText message="supplement.structuredStepsHint" /></FieldDescription>
         </FieldGroup>
 
         <DialogFooter className="sm:justify-between">
@@ -321,19 +336,22 @@ export function FindingDeliveryEditor({
             {data?.override ? (
               <Button type="button" variant="ghost" disabled={saving} onClick={() => void resetOverride()}>
                 <RotateCcwIcon data-icon="inline-start" />
-                撤销人工覆盖
+
+                <UIText message="supplement.revertManualOverride" />
               </Button>
             ) : null}
             {reproduction ? (
               <Button type="button" variant="ghost" disabled={saving} onClick={() => void deleteReproduction()}>
                 <Trash2Icon data-icon="inline-start" />
-                删除结构化复现
+
+                <UIText message="supplement.deleteStructuredReproduction" />
               </Button>
             ) : null}
           </div>
           <div className="flex gap-2">
             <Button type="button" variant="outline" disabled={saving} onClick={() => onOpenChange(false)}>
-              取消
+
+              <UIText message="screen.2cd0f3be8738a8" />
             </Button>
             <Button type="button" disabled={saving} onClick={() => void save()}>
               {saving ? "保存中…" : "保存"}

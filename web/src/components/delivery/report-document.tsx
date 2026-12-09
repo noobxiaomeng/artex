@@ -6,6 +6,7 @@ import { ReproSteps } from "@/components/delivery/finding-repro-section";
 import { Markdown } from "@/components/markdown";
 import type { DeliveryDoc, DeliveryFinding } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 /**
  * 交付报告预览：把冻结的快照（DeliveryDoc）排成跟导出的 Word 一个版式——A4，上下 1in、左右 1.25in；
@@ -75,25 +76,25 @@ function FindingBlock({ finding }: { finding: DeliveryFinding }) {
       <h2 className="mb-2 text-[17px] font-bold leading-snug break-words">{`${finding.number}. ${finding.title}`}</h2>
       {finding.incomplete && <Caption>{`内容不全，待补录：${finding.missing.join("、")}`}</Caption>}
 
-      <Label>漏洞标题：</Label>
+      <Label><UIText message="supplement.vulnerabilityTitleLabel" /></Label>
       <Body text={finding.title} />
 
-      <Label>漏洞危害：</Label>
+      <Label><UIText message="supplement.vulnerabilityImpactLabel" /></Label>
       <Plain>{hazardLine(finding)}</Plain>
       {(finding.cvss4_vector ?? "").trim() !== "" && <Caption>{`CVSS 4.0 向量：${finding.cvss4_vector}`}</Caption>}
       {finding.hazard.text?.trim() && <Body text={finding.hazard.text} />}
 
-      <Label>漏洞描述：</Label>
+      <Label><UIText message="supplement.vulnerabilityDescriptionLabel" /></Label>
       {finding.description.text?.trim() ? (
         <Body text={finding.description.text} />
       ) : (
         <Plain className="text-slate-500">{PENDING}</Plain>
       )}
 
-      <Label>漏洞复现：</Label>
+      <Label><UIText message="supplement.vulnerabilityReproductionLabel" /></Label>
       <ReproductionBlock repro={finding.reproduction} />
 
-      <Label>修复建议：</Label>
+      <Label><UIText message="supplement.remediationLabel" /></Label>
       {finding.remediation.text?.trim() ? (
         <Body text={finding.remediation.text} />
       ) : (
@@ -126,10 +127,10 @@ function Overview({ doc }: { doc: DeliveryDoc }) {
       </h1>
       {doc.client && <Plain>{`委托方：${doc.client}`}</Plain>}
       {dateText && <Plain>{dateText}</Plain>}
-      <h2 className="mt-6 mb-2 text-[17px] font-bold">漏洞统计</h2>
+      <h2 className="mt-6 mb-2 text-[17px] font-bold"><UIText message="supplement.vulnerabilityStatistics" /></h2>
       <Plain>{`共 ${total} 个漏洞：严重 ${doc.stats.critical || 0}、高危 ${doc.stats.high || 0}、中危 ${
         doc.stats.medium || 0
-      }、低危 ${doc.stats.low || 0}。`}</Plain>
+      }、低危 ${doc.stats.low || 0}${doc.stats.unassessed > 0 ? `、待评估 ${doc.stats.unassessed}` : ""}。`}</Plain>
       {doc.incomplete > 0 && <Caption>{`其中 ${doc.incomplete} 个内容不全，正文中已标「待补录」。`}</Caption>}
       {total > 0 && (
         <table
@@ -188,7 +189,7 @@ export function ReportDocument({ doc }: { doc: DeliveryDoc }) {
           <FindingBlock finding={finding} />
         </div>
       ))}
-      {doc.findings.length === 0 && !doc.include_overview && <Plain>（无漏洞）</Plain>}
+      {doc.findings.length === 0 && !doc.include_overview && <Plain><UIText message="supplement.noFindings" /></Plain>}
     </article>
   );
 }

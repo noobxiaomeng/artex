@@ -31,6 +31,7 @@ import {
   pocSeverity,
 } from "@/lib/poc-meta";
 import type { Poc } from "@/lib/types";
+import { UIText } from "@/i18n/ui-text";
 
 // 严重度照 nuclei 的写法。库里出现的别的等级编辑时也原样列出来，不逼人改掉。
 const SEVERITIES = ["critical", "high", "medium", "low", "info"];
@@ -113,26 +114,29 @@ export function PocFormDialog({
         <DialogHeader>
           <DialogTitle>{pocId === null ? "新增 PoC" : "编辑 PoC"}</DialogTitle>
           <DialogDescription>
-            正文是 Agent 检索后拿到的原文：请求报文、nuclei 模板、脚本或复现笔记，一律按纯文本保存与显示。
+
+            <UIText message="supplement.pocBodyDescription" />
           </DialogDescription>
         </DialogHeader>
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-16 text-muted-foreground text-sm">
-            <Loader2Icon className="size-4 animate-spin" /> 读取条目…
+            <Loader2Icon className="size-4 animate-spin" />  <UIText message="supplement.loadingEntry" />
           </div>
         ) : null}
         {!loading && loadError ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-destructive text-sm">
-            读取条目失败：{loadError}
+
+            <UIText message="supplement.loadEntryFailed" />{loadError}
             <Button size="sm" variant="outline" onClick={() => onOpenChange(false)}>
-              关闭
+
+              <UIText message="screen.3fd47edce45b36" />
             </Button>
           </div>
         ) : null}
         {!loading && !loadError ? (
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
             <div className="space-y-1.5">
-              <Label htmlFor="poc-name">名称 *</Label>
+              <Label htmlFor="poc-name"><UIText message="supplement.nameRequired" /></Label>
               <Input
                 ref={nameRef}
                 id="poc-name"
@@ -154,7 +158,7 @@ export function PocFormDialog({
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label htmlFor="poc-cve">CVE（逗号 / 空格分隔）</Label>
+                <Label htmlFor="poc-cve"><UIText message="supplement.cveSeparated" /></Label>
                 <Input
                   id="poc-cve"
                   value={form.cve}
@@ -164,7 +168,7 @@ export function PocFormDialog({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="poc-product">产品 / 组件</Label>
+                <Label htmlFor="poc-product"><UIText message="supplement.productComponent" /></Label>
                 <Input
                   id="poc-product"
                   value={form.product}
@@ -173,7 +177,7 @@ export function PocFormDialog({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="poc-type">漏洞类型</Label>
+                <Label htmlFor="poc-type"><UIText message="screen.5600494fad709b" /></Label>
                 <Input
                   id="poc-type"
                   value={form.vuln_type}
@@ -183,7 +187,7 @@ export function PocFormDialog({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>严重度</Label>
+                <Label><UIText message="screen.367839ef9f8c2f" /></Label>
                 <Select
                   value={severity || NONE}
                   onValueChange={(value) => set("severity", value === NONE ? "" : value)}
@@ -192,7 +196,7 @@ export function PocFormDialog({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value={NONE}>未标注</SelectItem>
+                    <SelectItem value={NONE}><UIText message="supplement.unlabeled" /></SelectItem>
                     {severityOptions.map((item) => {
                       const meta = pocSeverity(item);
                       return (
@@ -205,7 +209,7 @@ export function PocFormDialog({
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>类别</Label>
+                <Label><UIText message="screen.0d12cbd6562bfb" /></Label>
                 <Select
                   value={form.category || NONE}
                   onValueChange={(value) => set("category", value === NONE ? "" : (value as PocForm["category"]))}
@@ -224,7 +228,7 @@ export function PocFormDialog({
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="poc-source">来源</Label>
+                <Label htmlFor="poc-source"><UIText message="screen.a488e93d69cc12" /></Label>
                 <Input
                   id="poc-source"
                   value={form.source}
@@ -234,7 +238,7 @@ export function PocFormDialog({
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-tags">标签（逗号分隔）</Label>
+              <Label htmlFor="poc-tags"><UIText message="supplement.tagsCommaSeparated" /></Label>
               <Input
                 id="poc-tags"
                 value={form.tags}
@@ -243,7 +247,7 @@ export function PocFormDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-desc">描述 / 适用条件</Label>
+              <Label htmlFor="poc-desc"><UIText message="supplement.descriptionApplicability" /></Label>
               <Textarea
                 id="poc-desc"
                 value={form.description}
@@ -253,7 +257,7 @@ export function PocFormDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-refs">参考链接（换行 / 空格分隔；只有 http(s) 的会显示成链接）</Label>
+              <Label htmlFor="poc-refs"><UIText message="supplement.referencesSeparated" /></Label>
               <Textarea
                 id="poc-refs"
                 value={form.refs}
@@ -263,7 +267,7 @@ export function PocFormDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-content">正文</Label>
+              <Label htmlFor="poc-content"><UIText message="screen.d661c3d96d53eb" /></Label>
               <Textarea
                 id="poc-content"
                 value={form.content}
@@ -273,27 +277,30 @@ export function PocFormDialog({
                 spellCheck={false}
               />
               <p className="text-muted-foreground text-xs">
-                可以只记元数据不填正文。保存后缩进与换行原样保留；单条上限 8 MiB。
+
+                <UIText message="supplement.pocBodyOptionalHint" />
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-6">
               <div className="flex items-center gap-2 text-sm">
                 <Switch id="poc-enabled" checked={form.enabled} onCheckedChange={(value) => set("enabled", value)} />
-                <Label htmlFor="poc-enabled">启用</Label>
+                <Label htmlFor="poc-enabled"><UIText message="screen.f4f0ead1116b5b" /></Label>
               </div>
               <div className="flex items-center gap-2 text-sm">
                 <Switch id="poc-verified" checked={form.verified} onCheckedChange={(value) => set("verified", value)} />
-                <Label htmlFor="poc-verified">已验证</Label>
+                <Label htmlFor="poc-verified"><UIText message="screen.0a1b6f1b57f519" /></Label>
               </div>
             </div>
             <p className="text-muted-foreground text-xs">
-              停用与已验证是人工决定，重复导入不会改回去。停用后 Agent 的检索工具（search_poc）就取不到这一条。
+
+              <UIText message="supplement.pocFlagsManualHint" />
             </p>
           </div>
         ) : null}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-            取消
+
+            <UIText message="screen.2cd0f3be8738a8" />
           </Button>
           <Button onClick={submit} disabled={loading || !!loadError || saving}>
             {saving && <Loader2Icon data-icon="inline-start" />}

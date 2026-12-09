@@ -97,8 +97,7 @@ func (s *Server) applyFofaScoutBindings() error {
 	}); err != nil {
 		return err
 	}
-	// MCP 可见性：fofa server 直授 fofa_scout 与 worker（worker=存疑验证通道，
-	// 与 clown-src 去 fofa 后的收窄配套）。
+	// MCP 可见性：fofa server 直授 fofa_scout 与 worker（worker=存疑验证通道）。
 	if _, err := s.m.pg.Exec(`INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name)
 SELECT a.id, 'mcp', m.id, '' FROM agents a JOIN mcp_servers m ON m.name='fofa'
 WHERE a.key IN ($1, 'worker') AND m.enabled

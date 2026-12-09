@@ -81,3 +81,21 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
 	}
 }
+
+// The proxy address in the system prompt must be masked. ProxyAddr hands agents
+// the real, credentialled proxy (server/manager.go ProxyAddr), and this variable
+// is rendered into every model request and into the transcript — the model needs
+// to know a proxy exists, not its password.
+func TestWorkerSystemPromptMasksProxyCredentials(t *testing.T) {
+	t.Cleanup(func() { PromptOverride = nil })
+	PromptOverride = func(k string) (string, bool) {
+		return "{{if .ProxyAddr}}走代理 {{.ProxyAddr}}{{else}}手动{{end}}", true
+	}
+	got := workerSystem(context.Background(), "worker", "http://user:s3cret@192.0.2.10:8080", "", "/data", "/data")
+	if strings.Contains(got, "s3cret") {
+		t.Fatalf("the system prompt carries the proxy password: %q", got)
+	}
+	if !strings.Contains(got, "走代理 http://***@192.0.2.10:8080") {
+		t.Fatalf("the proxy branch did not render a masked address: %q", got)
+	}
+}

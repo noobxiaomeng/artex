@@ -161,24 +161,23 @@ func extractToken(r *http.Request) string {
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/basic-auth/check" {
+		if strings.HasPrefix(p, "/api/auth/") || strings.HasPrefix(p, "/api/internal/gateway/") || p == "/api/health" || p == "/api/basic-auth/check" {
 			h.ServeHTTP(w, r)
 			return
 		}
 		tok := extractToken(r)
 		if tok == "" {
-			writeErr(w, 401, "未授权")
+			writeProductError(w, 401, "unauthorized", "未授权", nil)
 			return
 		}
 		key := s.signingKey()
 		if key == nil {
-			// 回 503 而不是 401：前端收到 401 会清掉 token 把人送去登录页，
-			// 数据库抖一下不该把人踢下线。
-			writeErr(w, 503, errDataSourceUnavailable)
+			// 数据库抖动返回 503，不把有效会话误作未登录清掉。
+			writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 			return
 		}
 		if !verifyJWT(tok, key) {
-			writeErr(w, 401, "token 无效或已过期")
+			writeProductError(w, 401, "token_expired", "token 无效或已过期", nil)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -196,7 +195,7 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, _, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
@@ -210,27 +209,28 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	existing, _, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if existing != "" {
-		writeErr(w, 403, "密码已设置")
+		writeProductError(w, 403, "password_already_set", "密码已设置", nil)
 		return
 	}
 	var req struct {
 		Password string `json:"password"`
 	}
 	if err := decode(r, &req); err != nil || req.Password == "" {
-		writeErr(w, 400, "密码不能为空")
+		writeProductError(w, 400, "password_required", "密码不能为空", nil)
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
-		writeErr(w, 400, msg)
+		code, params := passwordValidationCode(req.Password)
+		writeProductError(w, 400, code, msg, params)
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		writeErr(w, 500, "密码加密失败")
+		writeProductError(w, 500, "password_hash_failed", "密码加密失败", nil)
 		return
 	}
 	// 用 INSERT ... ON CONFLICT DO NOTHING 而不是 upsert：上面那次 GetSetting 只是
@@ -238,16 +238,16 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	// 这期间别的请求完全可能先把密码设好，而读检查本身也可能因故障而失效。
 	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
 	if err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+		writeProductError(w, 500, "save_failed", "保存失败: "+err.Error(), nil)
 		return
 	}
 	if !inserted {
-		writeErr(w, 403, "密码已设置")
+		writeProductError(w, 403, "password_already_set", "密码已设置", nil)
 		return
 	}
 	tok, err := s.issueToken()
 	if err != nil {
-		writeErr(w, 500, "token 生成失败")
+		writeProductError(w, 500, "token_failed", "token 生成失败", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
@@ -265,11 +265,11 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	// 读不到密码哈希时回 503：这个接口下一步就要读写同一个设置，读不到就不该继续。
 	key := s.signingKey()
 	if key == nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if !verifyJWT(extractToken(r), key) {
-		writeErr(w, 401, "未授权")
+		writeProductError(w, 401, "unauthorized", "未授权", nil)
 		return
 	}
 	// 每次尝试都要跑一次 bcrypt 校验当前密码，持有 token 的人可以拿它爆破。
@@ -282,37 +282,38 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		NewPassword string `json:"new_password"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+		writeProductError(w, 400, "invalid_request", "请求格式错误", nil)
 		return
 	}
 	if req.NewPassword == "" {
-		writeErr(w, 400, "新密码不能为空")
+		writeProductError(w, 400, "new_password_required", "新密码不能为空", nil)
 		return
 	}
 	if msg := validatePassword(req.NewPassword); msg != "" {
-		writeErr(w, 400, msg)
+		code, params := passwordValidationCode(req.NewPassword)
+		writeProductError(w, 400, code, msg, params)
 		return
 	}
 	hash, ok, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
+		writeProductError(w, 403, "password_not_initialized", "密码未初始化，请先设置密码", nil)
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "当前密码错误")
+		writeProductError(w, 401, "current_password_incorrect", "当前密码错误", nil)
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
-		writeErr(w, 500, "密码加密失败")
+		writeProductError(w, 500, "password_hash_failed", "密码加密失败", nil)
 		return
 	}
 	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+		writeProductError(w, 500, "save_failed", "保存失败: "+err.Error(), nil)
 		return
 	}
 	tok, err := s.issueToken()
@@ -389,30 +390,37 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+		writeProductError(w, 400, "invalid_request", "请求格式错误", nil)
 		return
 	}
 	if req.Username != "ARTEX" {
-		writeErr(w, 401, "用户名或密码错误")
+		writeProductError(w, 401, "invalid_credentials", "用户名或密码错误", nil)
 		return
 	}
 	hash, ok, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
+		writeProductError(w, 403, "password_not_initialized", "密码未初始化，请先设置密码", nil)
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
-		writeErr(w, 401, "用户名或密码错误")
+		writeProductError(w, 401, "invalid_credentials", "用户名或密码错误", nil)
 		return
 	}
 	tok, err := s.issueToken()
 	if err != nil {
-		writeErr(w, 500, "token 生成失败")
+		writeProductError(w, 500, "token_failed", "token 生成失败", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+func passwordValidationCode(password string) (string, map[string]any) {
+	if utf8.RuneCountInString(password) < minPasswordRunes {
+		return "password_too_short", map[string]any{"min": minPasswordRunes}
+	}
+	return "password_too_long", map[string]any{"max": maxPasswordBytes}
 }

@@ -58,6 +58,9 @@ export const tasks: Task[] = [
     description: "Acme 官网与后台外部渗透（acme.com）",
     goal: "拿到 acme.com 后台管理权限，确认可读取用户敏感数据。",
     status: "running",
+    worker_count: 0,
+    worker_actual_count: 3,
+    worker_target_count: 3,
     created_at: T("2026-07-24T09:12:00Z"),
     created_unix: 1785489120,
     active_run_seconds: 28800,
@@ -68,7 +71,8 @@ export const tasks: Task[] = [
     paused: false,
     active: true,
     in_flight: 3,
-    findings: { critical: 1, high: 2, medium: 1, low: 0 },
+    // 与 findings[] 实际数据一致（t-acme-web：critical 2 / high 6 / medium 4 / low 1）。
+    findings: { critical: 2, high: 6, medium: 4, low: 1 },
     stalled: false,
     goals_total: 5,
     goals_met: 2,
@@ -87,6 +91,9 @@ export const tasks: Task[] = [
     description: "api.acme.com 越权与注入测试",
     goal: "评估 api.acme.com 订单/用户接口的越权(IDOR)与注入风险。",
     status: "running",
+    worker_count: 0,
+    worker_actual_count: 3,
+    worker_target_count: 3,
     created_at: T("2026-07-25T14:05:00Z"),
     created_unix: 1785592500,
     active_run_seconds: 14400,
@@ -97,7 +104,8 @@ export const tasks: Task[] = [
     paused: false,
     active: false,
     in_flight: 2,
-    findings: { critical: 0, high: 1, medium: 1, low: 0 },
+    // 与 findings[] 实际数据一致（t-acme-api：high 2 / low 1）。
+    findings: { critical: 0, high: 2, medium: 0, low: 1 },
     stalled: false,
     goals_total: 4,
     goals_met: 1,
@@ -116,6 +124,9 @@ export const tasks: Task[] = [
     description: "shop.acme.com 支付与订单链路",
     goal: "评估支付与订单接口的越权、金额篡改与竞态风险。",
     status: "paused",
+    worker_count: 0,
+    worker_actual_count: 3,
+    worker_target_count: 3,
     created_at: T("2026-07-22T08:30:00Z"),
     created_unix: 1785313800,
     active_run_seconds: 21600,
@@ -126,6 +137,8 @@ export const tasks: Task[] = [
     paused: true,
     active: false,
     in_flight: 0,
+    // 与 findings[] 实际数据一致（t-shop-pay 有 1 条 medium）。
+    findings: { critical: 0, high: 0, medium: 1, low: 0 },
     stalled: false,
     goals_total: 4,
     goals_met: 1,
@@ -144,6 +157,9 @@ export const tasks: Task[] = [
     description: "对外暴露面侦察（VPN / 边界服务）",
     goal: "识别 acme.com 对外暴露的可利用边界服务。",
     status: "done",
+    worker_count: 0,
+    worker_actual_count: 0,
+    worker_target_count: 3,
     created_at: T("2026-07-18T08:00:00Z"),
     created_unix: 1784966400,
     active_run_seconds: 86400,
@@ -603,6 +619,7 @@ export const findings: Finding[] = [
     name: "官网搜索接口报错型 SQL 注入",
     severity: "high",
     status: "pending",
+    intake_status: "eligible",
     report:
       '## 漏洞概述\n\n`www.acme.com/search` 的 `q` 参数存在**报错型 SQL 注入**（MSSQL），可读取数据库版本、库结构乃至敏感数据。\n\n## 影响\n\n- 可读取 `acme_prod` 库的表结构与用户/订单数据\n- 报错回显便于快速构造利用，风险高\n\n## 复现步骤\n\n1. 触发报错注入：\n\n```\nGET /search?q=1\' AND 1=CONVERT(int,@@version)--\n```\n\n2. 响应回显 MSSQL 版本报错，确认可注入\n3. 进一步枚举库：`sqlmap -u "https://www.acme.com/search?q=1" --dbs`\n\n## 修复建议\n\n- 全部改用参数化查询/预编译语句，杜绝字符串拼接\n- 关闭生产环境详细报错回显\n- 数据库账号最小权限，禁用 `xp_cmdshell` 等危险扩展\n',
     summary: "www.acme.com/search q 参数存在报错型 SQL 注入",
@@ -618,6 +635,7 @@ export const findings: Finding[] = [
     vulnclass: "IDOR",
     severity: "high",
     status: "pending",
+    intake_status: "rejected",
     summary: "api.acme.com/v1/orders?id= 可越权读取他人订单",
     evidence: "将 id=1001 改为 id=1002 返回他人订单（含收货地址、手机号），无归属校验。",
     intent_id: "i-5",
@@ -631,6 +649,7 @@ export const findings: Finding[] = [
     vulnclass: "Weak JWT",
     severity: "high",
     status: "pending",
+    intake_status: "needs_review",
     summary: "API JWT 使用弱密钥、可离线爆破伪造",
     evidence: "HS256，密钥 'secret'，john 5 秒破解 → 可伪造任意 sub 越权。",
     task_id: "t-acme-api",
@@ -1642,6 +1661,19 @@ export const activity: Activity[] = [
     kind: "text",
     summary:
       "g1 达成（4/4 里已 met 3 个：g1/g3/g4）。g2 严守量化验收——只进后台不算，必须拿到批量用户数据才盖章；已把 i3/i5 提到 priority 9 并细化为取数意图，等 worker 回传即可收官整个任务。",
+  },
+  // 每轮规划以一条 result 帧收尾，带本轮 token 用量（后端 TokenStatsBySession 只聚合
+  // kind='result' 的行，没有这条则 Plan 会话永远显示 0）。
+  {
+    seq: 1408,
+    worker: "planner",
+    ts: T("2026-07-26T03:56:02Z"),
+    kind: "result",
+    summary: "第 4 轮规划完成：更新 i3/i5 优先级，等 worker 回传取数结果。",
+    input_tokens: 248000,
+    output_tokens: 18600,
+    cache_read_tokens: 160000,
+    cache_write_tokens: 24000,
   },
 
   // work#1 · i1 子域枚举与端口扫描（done）
@@ -2762,6 +2794,19 @@ export const activity: Activity[] = [
     summary:
       "确认拿下。攻击路径：shop Fastjson RCE → DMZ 提权 → 内网 Jenkins 导出域凭据 → svc_deploy 属 Domain Admins → psexec DC01 SYSTEM → secretsdump 全域哈希。四个目标全部达成或推进中。",
   },
+  // 主 Agent 每段对话以一条 result 帧收尾（带 main_seg，与后端 'main:'||main_seg 对齐）。
+  {
+    seq: 406,
+    worker: "mainagent",
+    main_seg: 0,
+    ts: T("2026-07-26T00:22:20Z"),
+    kind: "result",
+    summary: "本段对话结束：四目标达成/推进中，等待下一轮指令。",
+    input_tokens: 152000,
+    output_tokens: 12400,
+    cache_read_tokens: 96000,
+    cache_write_tokens: 15000,
+  },
 ];
 
 export function activityForTask(): Activity[] {
@@ -2816,7 +2861,9 @@ export const tokenSessions: SessionTokenUsage[] = (() => {
   for (const item of activity) {
     if (item.kind !== "result") continue;
     let session = "";
-    if (item.worker === "mainagent") session = "main";
+    // 与后端 TokenStatsBySession 的 CASE 一致：主 Agent 的键是 'main:'||main_seg
+    // （前端按 main:<seg> 查表），不是裸 'main'。
+    if (item.worker === "mainagent") session = `main:${item.main_seg ?? 0}`;
     else if (item.worker === "planner") session = "plan";
     else if (item.intent_id) session = `intent:${item.intent_id}`;
     if (!session) continue;
@@ -2921,7 +2968,6 @@ export const trafficDetail: TrafficDetail = {
   req: `GET /v1/orders?id=1002 HTTP/1.1
 Host: api.acme.com
 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9...
-User-Agent: ARTEX-worker/1.0
 Accept: application/json
 
 `,
@@ -3336,13 +3382,15 @@ export const tools: Tool[] = [
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 export const settings: Settings = {
-  task_intelligence_enabled: false,
+  browser_screenshot_enabled: true,
+  browser_screenshot_timestamp_enabled: true,
+  task_intelligence_enabled: true,
   credential_agent_enabled: false,
   credential_traffic_binding: false,
   task_auto_title_enabled: false,
   chat_auto_title_enabled: false,
   traffic_capture: true,
-  agent_traffic_binding: false,
+  agent_traffic_binding: true,
   evidence_verify: "warn",
   idle_stop_rounds: 5,
   idle_stop_seconds: 10800,
@@ -3849,19 +3897,35 @@ export const conversationMessages: Record<number, Activity[]> = {
 };
 
 // ── 资产测试覆盖度（/tasks/{id}/coverage）──
-export const coverage = {
-  enabled: true,
-  scope_rows: 4,
-  denominator: 26,
-  tested: 11,
-  pct: 11 / 26,
-  by_type: [
-    { type: "subdomain", total: 6, tested: 4 },
-    { type: "service", total: 9, tested: 4 },
-    { type: "endpoint", total: 8, tested: 2 },
-    { type: "ip", total: 3, tested: 1 },
-  ],
+// 每类的 total 从 assets 现算（与 assetCounts 同一份来源），tested 是演示用的已测数，
+// 各 tested 之和保持 11。曾经 by_type 写死成 subdomain/service/endpoint/ip 四类、合计 26，
+// 与资产页签的六类构成对不上（root_domain 与 app 整类缺失），覆盖度卡片和资产页签互相矛盾。
+const coverageTestedByType: Record<string, number> = {
+  root_domain: 1,
+  subdomain: 3,
+  ip: 2,
+  service: 3,
+  app: 1,
+  endpoint: 1,
 };
+
+export const coverage = (() => {
+  const totals = new Map<string, number>();
+  for (const asset of assets) totals.set(asset.type, (totals.get(asset.type) ?? 0) + 1);
+  const by_type = [...totals.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([type, total]) => ({ type, total, tested: Math.min(coverageTestedByType[type] ?? 0, total) }));
+  const denominator = by_type.reduce((n, row) => n + row.total, 0);
+  const tested = by_type.reduce((n, row) => n + row.tested, 0);
+  return {
+    enabled: true,
+    scope_rows: 4,
+    denominator,
+    tested,
+    pct: denominator > 0 ? tested / denominator : null,
+    by_type,
+  };
+})();
 
 // ── 资产覆盖图（/tasks/{id}/coverage-graph）──
 export const coverageGraph = {

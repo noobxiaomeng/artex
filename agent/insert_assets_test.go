@@ -449,3 +449,58 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
 	}
 }
+
+// =====================================================================
+// TestInsertAssetsAppAllowedUnderWhitelist
+// 任务启用 allow 规则（白名单）时，app 类型资产（没有 domain/ip/url 候选串）不该被
+// 「不在允许范围内」挡掉：没有地址的资产不可能违反白名单。旧实现会永久拒绝它。
+// =====================================================================
+func TestInsertAssetsAppAllowedUnderWhitelist(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("whitelist app asset", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE bundle_id='com.whitelist.testapp'`)
+		_ = d.DeleteTask(task.ID)
+	}()
+	if _, err := d.Assets().CreateTaskInterceptRule(task.ID, "allow", "fuzzy_domain", "example.com", "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetTaskID(task.ID)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{"type": "app", "app_name": "Whitelist Test App", "bundle_id": "com.whitelist.testapp"},
+			// 对照：带域名的资产不在白名单内仍必须被拒（白名单语义不能一起放宽）。
+			map[string]any{"type": "root_domain", "domain": "not-allowed.example.net"},
+		},
+	})
+
+	results, _ := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("app 资产应插入成功（白名单只该挡带地址的资产），results=%v errors=%v", out["results"], out["errors"])
+	}
+	errs, _ := out["errors"].([]any)
+	if len(errs) != 1 {
+		t.Fatalf("不在白名单内的域名资产应被拒，errors=%v", out["errors"])
+	}
+	entry, _ := errs[0].(map[string]any)
+	if idx, _ := entry["index"].(float64); int(idx) != 1 {
+		t.Fatalf("被拒的应是 index=1 的域名资产，实际 %v", entry)
+	}
+
+	var stored int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE bundle_id='com.whitelist.testapp'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 1 {
+		t.Fatalf("app 资产应落库 1 行，实际 %d", stored)
+	}
+}

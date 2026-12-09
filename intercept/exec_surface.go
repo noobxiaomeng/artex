@@ -44,13 +44,18 @@ func decodedMatchValues(toolName string, subject []byte) []string {
 }
 
 // shellSendStream 按 SDK 的顺序拼出 shell_send 实际写进终端的内容：text、回车（submit）、
-// hex 解出的字节、paste（与 guard 包的 commandText 同口径）。它们进的是同一个终端，逐个
-// 字段看是几段无害的文字，拼起来才是一条命令；hex 的内容更是只有解码后才看得见。
-// keys 只能产生具名控制键，拼不出路径，不拼。
+// keys、hex 解出的字节、paste（.custom/norma/tool/shell_tools.go:206-229 的写入顺序）。
+// 它们进的是同一个终端，逐个字段看是几段无害的文字，拼起来才是一条命令；hex 的内容更是
+// 只有解码后才看得见。
+//
+// keys 也要拼：space / tab / enter 正是构造主机实参所需的分隔符，`text:"ssh"` +
+// `keys:["space"]` + `hex:[db09\r]` 在终端里是 `ssh db09`。把 keys 漏掉，同一次调用就能
+// 既给出命令又给出分隔符而提取不到目标。
 func shellSendStream(subject []byte) string {
 	var in struct {
 		Text   string   `json:"text"`
 		Submit bool     `json:"submit"`
+		Keys   []string `json:"keys"`
 		Hex    []string `json:"hex"`
 		Paste  string   `json:"paste"`
 	}
@@ -62,6 +67,11 @@ func shellSendStream(subject []byte) string {
 	if in.Submit {
 		b.WriteByte('\n') // 回车之后的内容另起一行
 	}
+	for _, k := range in.Keys {
+		if v, ok := shellSendKeyBytes(k); ok {
+			b.WriteString(v)
+		}
+	}
 	for _, h := range in.Hex {
 		if v, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "0x"), 16, 8); err == nil {
 			b.WriteByte(byte(v))
@@ -69,4 +79,33 @@ func shellSendStream(subject []byte) string {
 	}
 	b.WriteString(in.Paste)
 	return b.String()
+}
+
+// shellSendNamedKeys 与 SDK 的 namedKeys 同口径（.custom/norma/tool/shell_session.go:420-425）。
+var shellSendNamedKeys = map[string]string{
+	"enter": "\r", "return": "\r", "tab": "\t", "esc": "\x1b", "escape": "\x1b",
+	"backspace": "\x7f", "space": " ", "up": "\x1b[A", "down": "\x1b[B",
+	"right": "\x1b[C", "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F",
+	"pageup": "\x1b[5~", "pagedown": "\x1b[6~", "delete": "\x1b[3~", "insert": "\x1b[2~",
+}
+
+// shellSendKeyBytes 与 SDK 的 keyToBytes 同口径：具名键 → 字节；ctrl+<字母> → 控制字节；
+// 未知按键在 SDK 侧会让整次调用报错（不会写入），这里按「不写入」处理。
+func shellSendKeyBytes(k string) (string, bool) {
+	k = strings.ToLower(strings.TrimSpace(k))
+	if v, ok := shellSendNamedKeys[k]; ok {
+		return v, true
+	}
+	if strings.HasPrefix(k, "ctrl+") && len(k) == 6 {
+		c := k[5]
+		switch {
+		case c >= 'a' && c <= 'z':
+			return string([]byte{c & 0x1f}), true
+		case c == '[':
+			return "\x1b", true
+		case c == '\\':
+			return "\x1c", true
+		}
+	}
+	return "", false
 }

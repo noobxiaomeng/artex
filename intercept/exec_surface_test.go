@@ -195,6 +195,21 @@ func TestShellSendStreamIsPartOfTheMatchSurface(t *testing.T) {
 		t.Fatal("回车之后的 paste 是另起一行，不该被当成同一条命令")
 	}
 
+	// keys 同样是写进终端的那一股：space / tab 是真实分隔符（SDK 按 text → 回车 → keys →
+	// hex → paste 拼接），把 text 与 hex 连成一条命令；不拼的话「动词在 text、路径在 hex」
+	// 仍然对规则不可见。
+	keyed := toolInput(t, map[string]any{"session_id": "s1", "text": "cat", "keys": []string{"space"}, "hex": hexOf("/etc/shadow")})
+	if values := decodedMatchValues("shell_send", keyed); !slices.Contains(values, "cat /etc/shadow") {
+		t.Fatalf("keys 里的 space 应拼成真实分隔符，实际 %q", values)
+	}
+	if _, matched := interceptorWith(read).Match("shell_send", keyed); !matched {
+		t.Fatal("规则应能在 keys 拼出的那一股上命中")
+	}
+	tabbed := toolInput(t, map[string]any{"session_id": "s1", "text": "cat", "keys": []string{"tab"}, "hex": hexOf("/etc/shadow")})
+	if values := decodedMatchValues("shell_send", tabbed); !slices.Contains(values, "cat\t/etc/shadow") {
+		t.Fatalf("keys 里的 tab 应拼成制表符，实际 %q", values)
+	}
+
 	// 别的工具的匹配面不变：只有各个字符串值。
 	plain := decodedMatchValues("Bash", toolInput(t, map[string]string{"command": "ls", "cwd": "/tmp"}))
 	slices.Sort(plain)

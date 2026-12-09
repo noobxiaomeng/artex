@@ -25,6 +25,9 @@ import (
 
 // autoIntakeFinding 在 finding 落库后异步做 SRC 收录裁决。复用 planner 绑定模型
 // （规则理解是规划/判断类任务，与 retester 的技术复现分开）。
+//
+// 协程外壳只负责 recover 与调度；裁决本体在 runAutoIntake 里同步执行，单测可以直接
+// 调它验证开关、三级 provider 回退与各种失败落点。
 func (s *Server) autoIntakeFinding(findingID int64) {
 	if findingID <= 0 {
 		return
@@ -35,114 +38,120 @@ func (s *Server) autoIntakeFinding(findingID int64) {
 				log.Printf("[intake] finding %d 收录裁决协程 panic: %v", findingID, r)
 			}
 		}()
-		if s.ctx.Err() != nil {
-			return
-		}
-		// 并发上限：intake LLM 调用不走 triggerQ，批量上报时用信号量兜住
-		// 瞬时并发（排队等待，不丢弃；服务停机时退出）。
-		if s.intakeSem == nil {
-			s.intakeSem = make(chan struct{}, 3)
-		}
-		select {
-		case s.intakeSem <- struct{}{}:
-			defer func() { <-s.intakeSem }()
-		case <-s.ctx.Done():
-			return
-		}
-		// 开关：settings:auto_intake_review 未显式关闭（默认开）。
-		if on, ok, _ := s.m.pg.GetSetting("auto_intake_review"); ok && on != "true" {
-			return
-		}
-		f, err := s.m.pg.GetFinding(findingID)
-		if err != nil || f == nil {
-			return
-		}
-		// 取本任务 SRC 规则（任务级优先，空则全局）。
-		rules := ""
-		if f.TaskID != nil {
-			if v, rerr := s.m.pg.GetTaskSrcRules(*f.TaskID); rerr == nil && strings.TrimSpace(v) != "" {
-				rules = expandSrcRulesURLs(v)
-			}
-		}
-		if rules == "" {
-			g, _, _ := s.m.pg.GetSetting("src_intake_rules")
-			rules = expandSrcRulesURLs(g)
-		}
-		if strings.TrimSpace(rules) == "" {
-			// 无收录标准无法裁决，保持 unevaluated。
-			return
-		}
-		// provider 解析三级回退（审计 server-G1）：planner 绑定 → 任务 LLM 链
-		// 当前激活 profile → 全局。任务链-only 部署下前两级此前直接落到全局，
-		// 链路语义不一致且全局未配时裁决整体静默失效。
-		prov, _, ok := s.agentBindingProvider("planner")
-		if !ok && f.TaskID != nil {
-			if t, tok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); tok && t != nil {
-				if st := t.llmStateSnapshot(); st.ActiveID != nil {
-					prov, _, ok = s.providerForProfile(*st.ActiveID)
-				}
-			}
-		}
-		if !ok {
-			prov, _, ok = s.globalProvider()
-		}
-		if !ok || prov == nil {
-			log.Printf("[intake] finding %d 跳过：LLM 不可用", findingID)
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-		// 裁决核心走纯函数 EvaluateFindingIntake（可单测/离线 eval 复用）；
-		// 这里只注入生产 LLM 通道与 DB 落库。
-		status, reason, evalErr := EvaluateFindingIntake(ctx, rules,
-			IntakeFindingInput{VulnClass: f.VulnClass, Severity: f.Severity, Name: f.Name,
-				Summary: f.Summary, Evidence: f.Evidence, TrafficCount: f.TrafficCount},
-			func(c context.Context, system, user string) (string, error) {
-				// 预算放大：思考型模型思考段吃满小预算会导致正文为空。
-				return streamCollectTextMax(c, prov, system, user, 3072)
-			})
-		if evalErr != nil {
-			// 解析失败不再静默：落 needs_review + 原因，让前端徽章可见、可重试，
-			// 否则用户点「SRC 裁决」后永远看不到任何结果。LLM 通道错误则保留
-			// unevaluated（下次扫尾/钩子可重试），不写误导性状态。
-			var perr *intakeParseError
-			if errors.As(evalErr, &perr) {
-				log.Printf("[intake] finding %d 裁决结果解析失败：%v（原文：%s）", findingID, evalErr, truncateRunes(perr.raw, 200))
-				if merr := s.m.pg.SetFindingIntake(findingID, "needs_review",
-					"裁决输出解析失败（LLM 返回非法 JSON），可点击 SRC 裁决重试"); merr != nil {
-					log.Printf("[intake] finding %d 解析失败原因落库失败：%v", findingID, merr)
-				}
-				return
-			}
-			log.Printf("[intake] finding %d 收录裁决失败：%v", findingID, evalErr)
-			return
-		}
-		if err := s.m.pg.SetFindingIntake(findingID, status, reason); err != nil {
-			log.Printf("[intake] finding %d 裁决入库失败：%v", findingID, err)
-			return
-		}
-		log.Printf("[intake] finding %d 收录裁决：%s（%s）", findingID, status, truncateRunes(reason, 120))
-		// B-2 假点库回写（候选层）：rejected 且理由命中假点模式 → 登记候选供
-		// 人工 review。机器永不直接改 false-positive-cases.md（人工判别手册）。
-		if status == db.IntakeRejected && fpCandidatePattern(reason) {
-			c := &db.FindingFPCandidate{FindingID: findingID, VulnClass: f.VulnClass,
-				Source: "intake_rejected", Reason: reason, EvidenceSummary: truncateRunes(f.Evidence, 4000)}
-			if f.TaskID != nil {
-				c.TaskID = *f.TaskID
-			}
-			if err := s.m.pg.InsertFindingFPCandidate(c); err != nil {
-				log.Printf("[intake] finding %d 假点候选登记失败：%v", findingID, err)
-			} else {
-				log.Printf("[intake] finding %d 假点候选已登记（rejected，理由命中假点模式）", findingID)
-			}
-		}
-		// vuln_dispatcher：eligible + critical/high 自动深挖派发。
-		// 复用 deepenFinding 的 AddFindingFollowUpIntent 路径，无需人工点按钮。
-		if status == db.IntakeEligible && (f.Severity == "critical" || f.Severity == "high") {
-			s.dispatchDeepen(findingID, f, reason)
-		}
+		s.runAutoIntake(findingID)
 	}()
+}
+
+// runAutoIntake 是一次收录裁决的同步本体（信号量 → 开关 → 规则 → provider 回退 →
+// 裁决 → 落库 → 假点候选 / 自动深挖）。autoIntakeFinding 在后台协程里调它。
+func (s *Server) runAutoIntake(findingID int64) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	// 并发上限：intake LLM 调用不走 triggerQ，批量上报时用信号量兜住
+	// 瞬时并发（排队等待，不丢弃；服务停机时退出）。
+	if s.intakeSem == nil {
+		s.intakeSem = make(chan struct{}, 3)
+	}
+	select {
+	case s.intakeSem <- struct{}{}:
+		defer func() { <-s.intakeSem }()
+	case <-s.ctx.Done():
+		return
+	}
+	// 开关：settings:auto_intake_review 未显式关闭（默认开）。
+	if on, ok, _ := s.m.pg.GetSetting("auto_intake_review"); ok && on != "true" {
+		return
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil {
+		return
+	}
+	// 取本任务 SRC 规则（任务级优先，空则全局）。
+	rules := ""
+	if f.TaskID != nil {
+		if v, rerr := s.m.pg.GetTaskSrcRules(*f.TaskID); rerr == nil && strings.TrimSpace(v) != "" {
+			rules = expandSrcRulesURLs(v)
+		}
+	}
+	if rules == "" {
+		g, _, _ := s.m.pg.GetSetting("src_intake_rules")
+		rules = expandSrcRulesURLs(g)
+	}
+	if strings.TrimSpace(rules) == "" {
+		// 无收录标准无法裁决，保持 unevaluated。
+		return
+	}
+	// provider 解析三级回退（审计 server-G1）：planner 绑定 → 任务 LLM 链
+	// 当前激活 profile → 全局。任务链-only 部署下前两级此前直接落到全局，
+	// 链路语义不一致且全局未配时裁决整体静默失效。
+	prov, _, ok := s.agentBindingProvider("planner")
+	if !ok && f.TaskID != nil {
+		if t, tok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); tok && t != nil {
+			if st := t.llmStateSnapshot(); st.ActiveID != nil {
+				prov, _, ok = s.providerForProfile(*st.ActiveID)
+			}
+		}
+	}
+	if !ok {
+		prov, _, ok = s.globalProvider()
+	}
+	if !ok || prov == nil {
+		log.Printf("[intake] finding %d 跳过：LLM 不可用", findingID)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	// 裁决核心走纯函数 EvaluateFindingIntake（可单测/离线 eval 复用）；
+	// 这里只注入生产 LLM 通道与 DB 落库。
+	status, reason, evalErr := EvaluateFindingIntake(ctx, rules,
+		IntakeFindingInput{VulnClass: f.VulnClass, Severity: f.Severity, Name: f.Name,
+			Summary: f.Summary, Evidence: f.Evidence, TrafficCount: f.TrafficCount},
+		func(c context.Context, system, user string) (string, error) {
+			// 预算放大：思考型模型思考段吃满小预算会导致正文为空。
+			return streamCollectTextMax(c, prov, system, user, 3072)
+		})
+	if evalErr != nil {
+		// 解析失败不再静默：落 needs_review + 原因，让前端徽章可见、可重试，
+		// 否则用户点「SRC 裁决」后永远看不到任何结果。LLM 通道错误则保留
+		// unevaluated（下次扫尾/钩子可重试），不写误导性状态。
+		var perr *intakeParseError
+		if errors.As(evalErr, &perr) {
+			log.Printf("[intake] finding %d 裁决结果解析失败：%v（原文：%s）", findingID, evalErr, truncateRunes(perr.raw, 200))
+			if merr := s.m.pg.SetFindingIntake(findingID, "needs_review",
+				"裁决输出解析失败（LLM 返回非法 JSON），可点击 SRC 裁决重试"); merr != nil {
+				log.Printf("[intake] finding %d 解析失败原因落库失败：%v", findingID, merr)
+			}
+			return
+		}
+		log.Printf("[intake] finding %d 收录裁决失败：%v", findingID, evalErr)
+		return
+	}
+	if err := s.m.pg.SetFindingIntake(findingID, status, reason); err != nil {
+		log.Printf("[intake] finding %d 裁决入库失败：%v", findingID, err)
+		return
+	}
+	log.Printf("[intake] finding %d 收录裁决：%s（%s）", findingID, status, truncateRunes(reason, 120))
+	// B-2 假点库回写（候选层）：rejected 且理由命中假点模式 → 登记候选供
+	// 人工 review。机器永不直接改 false-positive-cases.md（人工判别手册）。
+	if status == db.IntakeRejected && fpCandidatePattern(reason) {
+		c := &db.FindingFPCandidate{FindingID: findingID, VulnClass: f.VulnClass,
+			Source: "intake_rejected", Reason: reason, EvidenceSummary: truncateRunes(f.Evidence, 4000)}
+		if f.TaskID != nil {
+			c.TaskID = *f.TaskID
+		}
+		if err := s.m.pg.InsertFindingFPCandidate(c); err != nil {
+			log.Printf("[intake] finding %d 假点候选登记失败：%v", findingID, err)
+		} else {
+			log.Printf("[intake] finding %d 假点候选已登记（rejected，理由命中假点模式）", findingID)
+		}
+	}
+	// vuln_dispatcher：eligible + critical/high 自动深挖派发。
+	// 复用 deepenFinding 的 AddFindingFollowUpIntent 路径，无需人工点按钮。
+	if status == db.IntakeEligible && (f.Severity == "critical" || f.Severity == "high") {
+		s.dispatchDeepen(findingID, f, reason)
+	}
 }
 
 // dispatchDeepen 为 eligible+critical/high 的 finding 自动创建深挖意图。

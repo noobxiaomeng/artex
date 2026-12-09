@@ -295,11 +295,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
-	// Widen the retest verdict CHECK to admit 'not_reproduced' (H3). The
-	// constraint is an anonymous inline one from CREATE TABLE IF NOT EXISTS,
-	// which never re-runs on existing databases, so swap it once here. The
-	// convention name is Postgres' default (table_column_check); DROP ... IF
-	// EXISTS keeps this a no-op on databases where someone already replaced it.
+	// Widen the retest verdict CHECK to admit 'not_reproduced' (H3).
 	if v, _, _ := d.GetSetting("finding_retests_verdict_notreproduced_v1"); v != "true" {
 		if _, err := d.Exec(`ALTER TABLE finding_retests DROP CONSTRAINT IF EXISTS finding_retests_verdict_check`); err != nil {
 			return fmt.Errorf("widen retest verdict constraint (drop): %w", err)
@@ -309,16 +305,21 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("finding_retests_verdict_notreproduced_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (用户
-	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
-	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
+	// Seed the built-in browser (Playwright) MCP once. Runtime screenshots and
+	// sandbox image selection determine the browser channel; no Chrome-only flag
+	// is forced here. The capture toggle reconciles proxy and CA at runtime.
 	// Insert only if absent so we never clobber user edits (args/env/enabled/
 	// visibility) on restart.
+	// No --browser here on purpose: @playwright/mcp defaults the chromium channel to
+	// "chrome" (Google Chrome), which is right on a host that has Chrome installed.
+	// Images that only ship Playwright's own chromium set ARTEX_BROWSER_MCP_BROWSER=
+	// chromium, and server.ensureBrowserMCPArgs adds the flag to this row and to any
+	// pre-existing row on the next reconcile.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'npx', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		`["@playwright/mcp","--headless","--no-sandbox"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
@@ -360,6 +361,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV11(); err != nil {
 		return fmt.Errorf("seed intercept rules v11: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV12(); err != nil {
+		return fmt.Errorf("seed intercept rules v12: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -373,6 +377,11 @@ ON CONFLICT (name) DO NOTHING`,
 	// class 留空串按「不放宽」处理，不会放宽拦截。
 	if err := d.MigrateInterceptRuleClassesV1(); err != nil {
 		log.Printf("[intercept] 规则类别迁移跳过（下次启动重试）: %v", err)
+	}
+	// 存量工具的 agents='null' 标量清成 '[]'（旧版死守卫写入的形态，会让 per-agent
+	// 工具计数整体报错）。非致命：失败只记日志，下次启动重试。
+	if err := d.MigrateToolAgentsNullV1(); err != nil {
+		log.Printf("[tools] agents=null 清理跳过（下次启动重试）: %v", err)
 	}
 	return nil
 }
@@ -411,13 +420,19 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
 // binding. Skills omitted here (e.g. playwright-cli) ship invisible by default —
 // the user turns them on per-agent when needed.
+//
+// 随版本带的 skill 只保留原版（api-recon / playwright-cli）与两个被代码硬依赖的
+// （fofa-src / web-fingerprint-fofa，见 server/profile_gate.go 与 server/fofa_scout.go）；
+// 其余本地自研 skill 已于 2026-12-04 移出仓库。fofa-src 与 web-fingerprint-fofa 的可见性
+// 由 fofa_scout 的种子逻辑（server/fofa_scout.go）负责，不在本表登记。
 var builtinSkillVisibility = map[string][]string{
 	"api-recon":             {"auto", "pentest", "worker"},
+	"attack-playbooks":      {"pentest", "worker"},
+	"pentest-toolchain":     {"pentest", "worker"},
+	"attack-surface-matrix": {"pentest", "worker"},
 	"hypothesis-driven":     {"pentest", "worker", "planner"},
-	"attack-surface-matrix": {"pentest", "worker", "planner"},
-	"whitebox-audit":        {"pentest", "worker", "planner", "auto"},
-	"attack-playbooks":      {"pentest", "worker", "planner", "retester", "mainagent"},
-	"pentest-toolchain":     {"pentest", "worker", "planner", "retester", "mainagent"},
+	"whitebox-audit":        {"pentest", "worker"},
+	"ddddocr":               {"pentest", "worker"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default

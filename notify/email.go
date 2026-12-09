@@ -23,7 +23,26 @@ const (
 	emailSessionTimeout = 45 * time.Second
 )
 
-// emailChannel 实现 SMTP 邮件投递。
+// EmailSessionBudget is the maximum SMTP dial and session time allowed by ctx.
+func EmailSessionBudget(ctx context.Context) time.Duration {
+	budget := emailDialTimeout + emailSessionTimeout
+	if d, ok := ctx.Deadline(); ok {
+		if left := time.Until(d); left < budget {
+			budget = left
+		}
+	}
+	return budget
+}
+
+// sessionDeadline is the session deadline: fixed cap and ctx minimum.
+func sessionDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(emailSessionTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return deadline
+}
+
 type emailChannel struct{}
 
 func (emailChannel) Kind() string { return KindEmail }

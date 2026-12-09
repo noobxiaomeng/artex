@@ -45,6 +45,15 @@ export function radixOverlayWasOpenAtPointerDown(): boolean {
   return overlayOpenAtLastPointerDown;
 }
 
+// shouldCloseOnInteractOutside 统一抽屉与对话框的「点外部要不要关」判定。
+// 只有点击落在当前组件的遮罩、且没有 Radix 弹层开着，才放行关闭。
+export function shouldCloseOnInteractOutside(
+  targetIsOverlay: boolean,
+  overlayWasOpen: boolean,
+): boolean {
+  return targetIsOverlay && !overlayWasOpen;
+}
+
 // copyText 把文本写入剪贴板,返回是否成功。
 // 背景:navigator.clipboard 仅在安全上下文(HTTPS / localhost)可用;通过 IP + HTTP
 // 访问时它为 undefined,此时降级到 execCommand("copy")。

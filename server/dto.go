@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 
@@ -77,12 +78,15 @@ type TaskDTO struct {
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
 	ShareGlobalAssets  bool               `json:"share_global_assets"`
-	WorkerCount        int                `json:"worker_count"` // 本任务 Worker 数;0=用全局默认
+	WorkerCount        int                `json:"worker_count"`        // 本任务 Worker 数;0=用全局默认
+	WorkerActualCount  int                `json:"worker_actual_count"` // live pool loops, including draining workers
+	WorkerTargetCount  int                `json:"worker_target_count"` // desired worker slots
 
-	NoResultSeconds     int    `json:"no_result_seconds"`
-	NoResultMinFindings int    `json:"no_result_min_findings"`
-	NoResultMinSeverity string `json:"no_result_min_severity"`
-	StopReason          string `json:"stop_reason"`
+	NoResultSeconds     int                `json:"no_result_seconds"`
+	NoResultMinFindings int                `json:"no_result_min_findings"`
+	NoResultMinSeverity string             `json:"no_result_min_severity"`
+	StopReason          string             `json:"stop_reason"`
+	ProxyRoute          *TaskProxyRouteDTO `json:"proxy_route,omitempty"`
 }
 
 type ProxyReconnectDTO struct {
@@ -99,6 +103,14 @@ type FindingCountsDTO struct {
 	High     int `json:"high"`
 	Medium   int `json:"medium"`
 	Low      int `json:"low"`
+}
+
+// TaskProxyRouteDTO summarizes a task container's effective proxy route override.
+type TaskProxyRouteDTO struct {
+	Mode           string `json:"mode"`
+	ProxyPoolID    string `json:"proxy_pool_id,omitempty"`
+	ProxyURL       string `json:"proxy_url,omitempty"`
+	EffectiveProxy string `json:"effective_proxy"`
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
@@ -129,6 +141,36 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 		CacheReadTokens:  u.CacheReadTokens,
 		CacheWriteTokens: u.CacheWriteTokens,
 	}
+}
+
+// fillTaskMetrics adds the whole-task aggregates a single-task response has to
+// carry. The task list computes them in one batched query; an endpoint that
+// returns one task pays one query for the same number. Tokens is a value type
+// without omitempty, so a DTO built without this serializes as an all-zero block
+// — which reads as "this task has spent nothing" rather than "not calculated".
+func fillTaskMetrics(dto *TaskDTO, t *Task) {
+	if dto == nil || t == nil || t.Store == nil {
+		return
+	}
+	usage, err := t.Store.TokenTotal()
+	if err != nil {
+		// A failed aggregate leaves the all-zero block, which is exactly the
+		// symptom this fill exists to remove. It is a value type without
+		// omitempty, so there is no way to say "not calculated" in the payload —
+		// at least leave a trace instead of returning silently.
+		log.Printf("[tasks] token total for task %s: %v", t.ID, err)
+		return
+	}
+	dto.Tokens = tokenTotalDTO(usage)
+}
+
+// taskDTOWithMetrics is taskDTO plus the whole-task token total, for the
+// endpoints that return a single task. The list endpoint fills the same field
+// from its batched query, so the two views agree.
+func taskDTOWithMetrics(t *Task, status string) TaskDTO {
+	dto := taskDTO(t, status)
+	fillTaskMetrics(&dto, t)
+	return dto
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
@@ -186,7 +228,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
 		ShareGlobalAssets:  lifecycle.ShareGlobalAssets,
-		WorkerCount:        t.WorkerCount,
+		WorkerCount:        lifecycle.WorkerCount,
 
 		NoResultSeconds:     t.NoResultSeconds,
 		NoResultMinFindings: t.NoResultMinFindings,
@@ -205,28 +247,40 @@ func completedRFC(unix int64) string {
 
 // ---- TrafficExchange (frontend "TrafficExchange") ---- ts as RFC3339.
 type TrafficExchangeDTO struct {
-	ID          string `json:"id"`
-	TS          string `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
+	ID             string `json:"id"`
+	TS             string `json:"ts"`
+	Host           string `json:"host"`
+	Method         string `json:"method"`
+	URL            string `json:"url"`
+	Status         int    `json:"status"`
+	ContentType    string `json:"content_type"`
+	RespLen        int    `json:"resp_len"`
+	SandboxScope   string `json:"sandbox_scope,omitempty"`
+	SandboxOwnerID string `json:"sandbox_owner_id,omitempty"`
+	ContainerID    string `json:"container_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	IntentID       int64  `json:"intent_id,omitempty"`
+	SrcIP          string `json:"src_ip,omitempty"`
 }
 
 func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 	out := make([]TrafficExchangeDTO, 0, len(ex))
 	for _, e := range ex {
 		out = append(out, TrafficExchangeDTO{
-			ID:          e.ID,
-			TS:          rfc3339(time.Unix(e.TS, 0)),
-			Host:        e.Host,
-			Method:      e.Method,
-			URL:         e.URL,
-			Status:      e.Status,
-			ContentType: e.ContentType,
-			RespLen:     e.RespLen,
+			ID:             e.ID,
+			TS:             rfc3339(time.Unix(e.TS, 0)),
+			Host:           e.Host,
+			Method:         e.Method,
+			URL:            e.URL,
+			Status:         e.Status,
+			ContentType:    e.ContentType,
+			RespLen:        e.RespLen,
+			SandboxScope:   e.SandboxScope,
+			SandboxOwnerID: e.SandboxOwnerID,
+			ContainerID:    e.ContainerID,
+			SessionID:      e.SessionID,
+			IntentID:       e.IntentID,
+			SrcIP:          e.SrcIP,
 		})
 	}
 	return out
@@ -370,24 +424,26 @@ type FindingDTO struct {
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
 
-	ID                   string   `json:"id"`
-	FindingID            string   `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
-	VulnClass            string   `json:"vulnclass"`
-	Name                 string   `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
-	Severity             string   `json:"severity"`       // critical | high | medium | low
-	CVSS4Vector          string   `json:"cvss4_vector,omitempty"`
-	CVSS4Score           *float64 `json:"cvss4_score,omitempty"`
-	CVSS4Nomenclature    string   `json:"cvss4_nomenclature,omitempty"`
-	Status               string   `json:"status"`                  // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	IntakeStatus         string   `json:"intake_status,omitempty"` // SRC 收录裁决: unevaluated | eligible | rejected | needs_review
-	IntakeReason         string   `json:"intake_reason,omitempty"`
-	CVE                  string   `json:"cve,omitempty"` // 关联的 CVE 编号（模型上报时给了才有）
-	KEV                  *bool    `json:"kev,omitempty"` // 给了编号就明写 true / false：在不在 CISA 的在野利用目录里
-	KEVAdded             string   `json:"kev_added,omitempty"`
-	Summary              string   `json:"summary"`
-	Evidence             string   `json:"evidence"`
-	Report               string   `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
-	ReportConversationID *int64   `json:"report_conversation_id,omitempty"`
+	ID                string   `json:"id"`
+	FindingID         string   `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	VulnClass         string   `json:"vulnclass"`
+	Name              string   `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
+	Severity          string   `json:"severity"`       // critical | high | medium | low
+	CVSS4Vector       string   `json:"cvss4_vector,omitempty"`
+	CVSS4Score        *float64 `json:"cvss4_score,omitempty"`
+	CVSS4Nomenclature string   `json:"cvss4_nomenclature,omitempty"`
+	Status            string   `json:"status"`                  // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	IntakeStatus      string   `json:"intake_status,omitempty"` // SRC 收录裁决: unevaluated | eligible | rejected | needs_review
+	IntakeReason      string   `json:"intake_reason,omitempty"`
+	CVE               string   `json:"cve,omitempty"` // 关联的 CVE 编号（模型上报时给了才有）
+	KEV               *bool    `json:"kev,omitempty"` // 给了编号就明写 true / false：在不在 CISA 的在野利用目录里
+	KEVAdded          string   `json:"kev_added,omitempty"`
+	// Remark 是人工备注（2026-12-04 加）：模型的 summary/evidence 之外，人补的判断。
+	Remark               string `json:"remark,omitempty"`
+	Summary              string `json:"summary"`
+	Evidence             string `json:"evidence"`
+	Report               string `json:"report,omitempty"`
+	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -492,6 +548,8 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		if m, ok := meta[n.ID]; ok {
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
+			d.Remark = m.Remark
+			d.Evidence = m.Evidence
 			d.TrafficCount = m.TrafficCount
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
 		}
@@ -535,6 +593,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		IntakeReason:         f.IntakeReason,
 		CVE:                  f.CVE,
 		KEVAdded:             f.KEVAdded,
+		Remark:               f.Remark,
 		Summary:              f.Summary,
 		Evidence:             f.Evidence,
 		Report:               f.Report,
@@ -719,7 +778,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		Name:             p.Name,
 		Format:           p.Format,
 		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
+		Proxy:            maskSecrets(p.Proxy),
 		Model:            p.Model,
 		APIKeyHint:       p.APIKeyHint,
 		RatePerSecond:    p.RatePerSecond,

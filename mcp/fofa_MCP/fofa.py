@@ -81,9 +81,19 @@ FOFA_CACHE_TTL = _env_int("FOFA_CACHE_TTL", 600)
 FOFA_GROUP_MIN_HOSTS = _env_int("FOFA_GROUP_MIN_HOSTS", 8, 2)
 FOFA_GROUP_RATIO = 0.8
 FOFA_GROUP_SAMPLE = _env_int("FOFA_GROUP_SAMPLE", 5, 1)
-RAW_RESULT_DIR = Path(
-    os.getenv("FOFA_RAW_RESULT_DIR", r"E:\ARTEX\data\fofa_raw")
-).expanduser()
+def _default_raw_result_dir(platform: str = os.name) -> Path:
+    if platform == "nt":
+        return Path(r"E:\ARTEX\data\fofa_raw")
+    return Path.home() / ".artex" / "fofa_raw"
+
+
+def _raw_result_dir(override: str | None, platform: str = os.name) -> Path:
+    if override:
+        return Path(override).expanduser()
+    return _default_raw_result_dir(platform)
+
+
+RAW_RESULT_DIR = _raw_result_dir(os.getenv("FOFA_RAW_RESULT_DIR"))
 
 # 单并发锁：所有 agent 共享本进程，同一时刻只放行一个 FOFA 调用（其余排队）。
 _fofa_lock = asyncio.Lock()

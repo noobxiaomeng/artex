@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/Autumn-27/artex/vulnintel"
@@ -71,8 +72,11 @@ const vulnintelEPSSInsert = `INSERT INTO vulnintel.epss (cve_id, score, percenti
 SELECT u.id, u.score, u.percentile, $4::timestamptz FROM unnest($1::text[], $2::float8[], $3::float8[]) AS u(id, score, percentile)
 ON CONFLICT (cve_id) DO NOTHING`
 
-// UpsertCVEs 写一批归一后的 CVE，返回这次新插进去的编号（顺序与输入一致）。整批一个事务，失败整批回滚，
-// 调用方按页重试。产品索引随记录整体替换：这批 CVE 的旧行先清掉，再整批写入。
+// UpsertCVEs 写一批归一后的 CVE，返回这次新插进去的编号（顺序与输入一致）。整批一个事务，
+// 但每条记录各自套一个保存点：某条被 PostgreSQL 确定性拒收（清洗漏掉的控制字符之类）时只
+// 回滚这一条、记日志跳过，不让整页回滚。否则同步层每轮都从同一个 startIndex 重试、每轮
+// 同样失败，NVD 同步永远完不成（见 server/vulnintel_sync.go 的 pullWindow）。
+// 产品索引随记录整体替换：这批 CVE 的旧行先清掉，再整批写入。
 func (d *DB) UpsertCVEs(ctx context.Context, recs []vulnintel.Record) ([]string, error) {
 	inserted := []string{}
 	if len(recs) == 0 {
@@ -87,30 +91,24 @@ func (d *DB) UpsertCVEs(ctx context.Context, recs []vulnintel.Record) ([]string,
 	cveIDs := make([]string, 0, len(recs))
 	var products vulnintelProductRows
 	for _, rec := range recs {
+		// 每条记录一个保存点：PG 里事务内任一语句报错会让整个事务进入 aborted 状态，此后所有
+		// 语句（含 COMMIT）一律失败——只有保存点能把错误隔离在这一条上（与 db/notification.go
+		// 的 RecordNotificationEventTx 同一手法）。
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT vulnintel_rec`); err != nil {
+			return nil, fmt.Errorf("vulnintel upsert: savepoint: %w", err)
+		}
+		if err := upsertCVERecord(ctx, tx, rec, &products, &inserted); err != nil {
+			log.Printf("[vulnintel] 跳过一条落库被拒的 CVE %s（其余记录不受影响）: %v", rec.ID, err)
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT vulnintel_rec`); rbErr != nil {
+				return nil, fmt.Errorf("vulnintel upsert: rollback to savepoint: %w", rbErr)
+			}
+			continue
+		}
+		// 释放保存点，避免长事务里积攒无用的保存点。
+		if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT vulnintel_rec`); err != nil {
+			return nil, fmt.Errorf("vulnintel upsert: release savepoint: %w", err)
+		}
 		cveIDs = append(cveIDs, rec.ID)
-		// cwe 与 refs 两列不允许 NULL：没给就按空数组写。
-		cwe := rec.CWE
-		if cwe == nil {
-			cwe = []string{}
-		}
-		refs, err := vulnintelArrayJSON(rec.Refs)
-		if err != nil {
-			return nil, fmt.Errorf("vulnintel upsert %s: encoding refs: %w", rec.ID, err)
-		}
-		var isNew bool
-		err = tx.QueryRowContext(ctx, vulnintelCVEUpsert,
-			rec.ID, rec.Published, rec.LastModified, rec.Status, rec.Summary, rec.CVSS31Score, rec.CVSS31Severity,
-			rec.CVSS31Vector, rec.CVSS2Score, rec.CVSS4Score, cwe, rec.SSVCExploitation, rec.HasExploitRef,
-			rec.KEVAdded != "", rec.KEVAdded, rec.KEVDue, rec.KEVName, rec.KEVRequiredAction, refs).Scan(&isNew)
-		if err != nil {
-			return nil, fmt.Errorf("vulnintel upsert %s: %w", rec.ID, err)
-		}
-		if isNew {
-			inserted = append(inserted, rec.ID)
-		}
-		if err := products.add(rec.ID, rec.Constraints); err != nil {
-			return nil, fmt.Errorf("vulnintel upsert: indexing products: %w", err)
-		}
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM vulnintel.cve_products WHERE cve_id = ANY($1::text[])`, cveIDs); err != nil {
 		return nil, fmt.Errorf("vulnintel upsert: clearing products: %w", err)
@@ -125,6 +123,34 @@ func (d *DB) UpsertCVEs(ctx context.Context, recs []vulnintel.Record) ([]string,
 		return nil, fmt.Errorf("vulnintel upsert: commit: %w", err)
 	}
 	return inserted, nil
+}
+
+// upsertCVERecord 写一条 CVE 并把它摊进产品索引；失败由调用方回滚到保存点。
+func upsertCVERecord(ctx context.Context, tx *sql.Tx, rec vulnintel.Record, products *vulnintelProductRows, inserted *[]string) error {
+	// cwe 与 refs 两列不允许 NULL：没给就按空数组写。
+	cwe := rec.CWE
+	if cwe == nil {
+		cwe = []string{}
+	}
+	refs, err := vulnintelArrayJSON(rec.Refs)
+	if err != nil {
+		return fmt.Errorf("vulnintel upsert %s: encoding refs: %w", rec.ID, err)
+	}
+	var isNew bool
+	err = tx.QueryRowContext(ctx, vulnintelCVEUpsert,
+		rec.ID, rec.Published, rec.LastModified, rec.Status, rec.Summary, rec.CVSS31Score, rec.CVSS31Severity,
+		rec.CVSS31Vector, rec.CVSS2Score, rec.CVSS4Score, cwe, rec.SSVCExploitation, rec.HasExploitRef,
+		rec.KEVAdded != "", rec.KEVAdded, rec.KEVDue, rec.KEVName, rec.KEVRequiredAction, refs).Scan(&isNew)
+	if err != nil {
+		return fmt.Errorf("vulnintel upsert %s: %w", rec.ID, err)
+	}
+	if err := products.add(rec.ID, rec.Constraints); err != nil {
+		return fmt.Errorf("vulnintel upsert: indexing products: %w", err)
+	}
+	if isNew {
+		*inserted = append(*inserted, rec.ID)
+	}
+	return nil
 }
 
 // vulnintelArrayJSON 把切片编成 JSON 文本；没给（nil）按空数组 []，列里不出现 null。

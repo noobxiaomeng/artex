@@ -34,6 +34,13 @@ type archiveBatchItem struct {
 }
 
 func (s *Server) startTaskArchiveWorker() {
+	s.startTaskArchiveWorkerContext(s.ctx)
+}
+
+func (s *Server) startTaskArchiveWorkerContext(ctx context.Context) {
+	s.stopTaskArchiveWorker()
+	ctx, s.archiveCancel = context.WithCancel(ctx)
+	s.archiveCtx = ctx
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
@@ -63,21 +70,32 @@ func (s *Server) startTaskArchiveWorker() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
-			if err := s.runOneTaskArchiveJob(); err != nil {
+			if err := s.runOneTaskArchiveJobContext(ctx); err != nil {
 				log.Printf("[task-archive] worker: %v", err)
 			}
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-s.archiveWake:
 			case <-ticker.C:
 			}
 		}
 	}()
+
 	s.notifyTaskArchiveWorker()
 }
 
+// stopTaskArchiveWorker cancels only the archive loop and waits for its exit.
+// Replacing its context without this wait would race with the loop's readers.
+func (s *Server) stopTaskArchiveWorker() {
+	if s.archiveCancel != nil {
+		s.archiveCancel()
+	}
+	s.archiveWG.Wait()
+}
+
 func (s *Server) notifyTaskArchiveWorker() {
+
 	if s == nil || s.archiveWake == nil {
 		return
 	}
@@ -88,18 +106,26 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	job, err := s.m.pg.ClaimTaskArchiveJob(s.ctx)
+	ctx := s.ctx
+	if s.archiveCtx != nil {
+		ctx = s.archiveCtx
+	}
+	return s.runOneTaskArchiveJobContext(ctx)
+}
+
+func (s *Server) runOneTaskArchiveJobContext(ctx context.Context) error {
+	job, err := s.m.pg.ClaimTaskArchiveJob(ctx)
 	if err != nil || job == nil {
 		return err
 	}
 	var runErr error
 	switch job.State {
 	case pgdb.Archiving:
-		runErr = s.archiveTask(job)
+		runErr = s.archiveTaskContext(ctx, job)
 	case pgdb.Restoring:
-		runErr = s.restoreTaskArchive(job)
+		runErr = s.restoreTaskArchiveContext(ctx, job)
 	case pgdb.Deleting:
-		runErr = s.deleteTaskArchive(job)
+		runErr = s.deleteTaskArchiveContext(ctx, job)
 	default:
 		runErr = fmt.Errorf("unknown claimed archive state %q", job.State)
 	}
@@ -115,6 +141,10 @@ func (s *Server) runOneTaskArchiveJob() error {
 }
 
 func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
+	return s.archiveTaskContext(s.ctx, job)
+}
+
+func (s *Server) archiveTaskContext(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
 	if !s.beginTaskDelete(taskID) {
 		return errors.New("任务正在进行其他归档或删除操作")
@@ -126,7 +156,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}
 	}()
 	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
-	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
+	drainCtx, cancel := context.WithTimeout(ctx, taskDeleteDrainTimeout)
 	defer cancel()
 	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
 		return errors.New("任务仍有运行中的 Agent，请先暂停后重试归档")
@@ -185,7 +215,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
+	if err = s.evidenceStore().CopySnapshots(ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
@@ -239,6 +269,10 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 }
 
 func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
+	return s.restoreTaskArchiveContext(s.ctx, job)
+}
+
+func (s *Server) restoreTaskArchiveContext(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
 	if err := validateArchivePath(s.m.dir, job.ArchivePath); err != nil {
 		return err
 	}
@@ -284,7 +318,7 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	return s.evidenceStore().WithInstalledSnapshots(s.ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
+	return s.evidenceStore().WithInstalledSnapshots(ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
 		return s.restoreTaskArchivePayload(job, &snapshot, extracted)
 	})
 }
@@ -393,6 +427,10 @@ func (s *Server) loadRestoredTask(taskID int64) {
 }
 
 func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {
+	return s.deleteTaskArchiveContext(s.ctx, job)
+}
+
+func (s *Server) deleteTaskArchiveContext(_ context.Context, job *pgdb.TaskArchive) error {
 	if err := validateArchivePath(s.m.dir, job.ArchivePath); err != nil {
 		return err
 	}

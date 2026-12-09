@@ -7,7 +7,7 @@ import (
 
 // B-2 假点库回写闭环（下半）：retester 判 not_reproduced 时，候选自动登记进
 // finding_fp_candidates（append-only）。这张表只是「待人工确认」队列——
-// 机器永不直接改 skills/clown-src/知识库/false-positive-cases.md（人工判别
+// 机器永不直接改人工维护的误报案例库文件（人工判别
 // 手册，机器直写会污染判例）。
 func TestRetestNotReproducedRegistersFPCandidate(t *testing.T) {
 	d, fid := retestDB(t)

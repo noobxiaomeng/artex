@@ -234,6 +234,32 @@ func newIdleTask(t *testing.T, name string) (*Manager, *Task, int64) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	oldPools, poolsSet, err := m.pg.GetSetting(settingWorkerPools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWorkers, workersSet, err := m.pg.GetSetting(settingWorkers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.Exec("DELETE FROM settings WHERE key=$1", settingWorkerPools); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWorkers(1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for key, saved := range map[string]struct {
+			value string
+			set   bool
+		}{settingWorkerPools: {oldPools, poolsSet}, settingWorkers: {oldWorkers, workersSet}} {
+			if saved.set {
+				_ = m.pg.SetSetting(key, saved.value)
+			} else {
+				_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", key)
+			}
+		}
+	})
 	task, err := m.CreateTaskWithOptions(name, "goal", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)

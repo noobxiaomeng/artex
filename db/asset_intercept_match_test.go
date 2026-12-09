@@ -99,6 +99,39 @@ func TestEvaluateAssetGate(t *testing.T) {
 	}
 }
 
+// TestEvaluateAssetGateAllowsCandidateFreeAssets 没有 domain/ip/url 的资产（如 app）
+// 不可能违反白名单：启用 allow 规则时它既不该被「不在允许范围」拒绝，也不该被
+// block 规则命中。app 资产（bundle_id/app_name）在 insert_assets 里就是这种形状。
+func TestEvaluateAssetGateAllowsCandidateFreeAssets(t *testing.T) {
+	allow := []AssetInterceptRule{rule("fuzzy_domain", "example.com", true)}
+	block := []AssetInterceptRule{rule("fuzzy_domain", ".gov.cn", true)}
+
+	// 空候选 + 启用白名单 → 放行（旧实现判「不在允许范围」）。
+	if d := EvaluateAssetGate(block, allow, nil, nil, nil); !d.Allowed {
+		t.Fatalf("无候选串的资产应放行，实际拒绝: %s", d.Reason)
+	}
+
+	// 空候选 + 只有拦截规则 → 同样不可能命中，放行。
+	if d := EvaluateAssetGate(block, nil, nil, nil, nil); !d.Allowed {
+		t.Fatalf("无候选串且无白名单应放行，实际拒绝: %s", d.Reason)
+	}
+
+	// 有候选串时白名单语义不变：不在范围内的仍被拒。
+	if d := EvaluateAssetGate(nil, allow, []string{"foo.other.com"}, nil, nil); d.Allowed {
+		t.Fatal("有候选串且不在白名单内仍应拒绝")
+	}
+
+	// 已落库 app 资产走 CheckAssetsIntercept 的同一判定：候选串为空。
+	a := &Asset{Type: "app", AppName: "某 App", BundleID: "com.example.app"}
+	domains, ips, urls := a.interceptCandidates()
+	if len(domains)+len(ips)+len(urls) != 0 {
+		t.Fatalf("app 资产不应有候选串: domains=%v ips=%v urls=%v", domains, ips, urls)
+	}
+	if d := EvaluateAssetGate(block, allow, domains, ips, urls); !d.Allowed {
+		t.Fatalf("app 资产应放行，实际拒绝: %s", d.Reason)
+	}
+}
+
 func TestAssetInterceptCandidates(t *testing.T) {
 	// 只带 URL 的服务资产：host 应被拆出并归入域名候选，从而被 fuzzy_domain 命中。
 	a := &Asset{Type: "service", URL: "https://portal.beijing.gov.cn:8443/app"}

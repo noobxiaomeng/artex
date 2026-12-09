@@ -103,7 +103,7 @@ func (s *profilePathSource) DisabledPaths(ctx context.Context) (guard.ProfilePat
 	if len(disabledSkills) == 0 && len(disabledMCP) == 0 {
 		// 禁用表为空（SRC 档）：读过库确认了就到此为止，不读盘、也不解析基准目录。
 		// 这一档是每次工具调用都会走的热路径，多算一次基准目录没有任何用处（闸门按
-		// Roots 为空直接放行）。通用档从 2026-12-04 起禁了 clown-src，走下面的全流程。
+		// Roots 为空直接放行）。红队档从 2026-12-04 起禁了 fofa-src，走下面的全流程。
 		return guard.ProfilePaths{Profile: tp.Key}, nil
 	}
 

@@ -81,6 +81,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 			// 历史页看不到这些拒绝，两边的可观测性就不对等了。interceptor 为空时维持
 			// 现状——没有规则层，也就没有历史可写。
 			if g.interceptor != nil {
+				ctx = intercept.WithCall(ctx, DeferredToolWrapper, ev.Input)
 				g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx),
 					intercept.Decision{Action: "deny", Message: reason},
 					DeferredToolWrapper, historySafeInput(ev.Input), "denied")

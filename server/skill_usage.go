@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -17,6 +18,24 @@ import (
 // maxLedgerSkillName caps the skill name stored for a MISS — that string comes
 // straight from the model and is otherwise unbounded.
 const maxLedgerSkillName = 128
+
+// capLedgerSkillName truncates on a rune boundary. A byte-wise cut can split a
+// multi-byte rune (中文 is 3 bytes); the half-rune makes the INSERT into the UTF8
+// text column fail, and record() only logs that — the ledger row is lost.
+func capLedgerSkillName(name string) string {
+	return capLedgerSkillNameLimit(name, maxLedgerSkillName)
+}
+
+func capLedgerSkillNameLimit(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut]
+}
 
 // meteredSkill wraps the Skill meta-tool to append one skill_usage row per call.
 // The metering lives here rather than in Registry.OnInvoke because OnInvoke only
@@ -70,7 +89,7 @@ func (m *meteredSkill) record(input json.RawMessage) {
 		}
 	}
 	if len(name) > maxLedgerSkillName {
-		name = name[:maxLedgerSkillName]
+		name = capLedgerSkillName(name)
 	}
 	err := m.pg.InsertSkillUsage(&db.SkillUsage{
 		Skill:         name,

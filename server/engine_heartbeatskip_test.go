@@ -8,9 +8,9 @@ import "testing"
 // would short-circuit. See plannerLoop's runRound.
 func TestHeartbeatSkipGatedOnTaskState(t *testing.T) {
 	cases := []struct {
-		name                          string
-		paused, deleting, terminal    bool
-		want                          bool
+		name                       string
+		paused, deleting, terminal bool
+		want                       bool
 	}{
 		{"healthy task skips idle round", false, false, false, true},
 		{"paused task never skips", true, false, false, false},

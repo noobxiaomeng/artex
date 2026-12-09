@@ -6,28 +6,40 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+	actool "github.com/Autumn-27/norma/tool"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
+type findingCaseFilters struct {
+	Severity   string `json:"severity"`
+	Status     string `json:"status"`
+	VulnClass  string `json:"vulnclass"`
+	TaskID     string `json:"task_id"`
+	Query      string `json:"q"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	AssetScope string `json:"asset_scope"`
+}
+
 type findingCaseRequest struct {
-	TaskID         json.RawMessage   `json:"task_id"`
-	FindingID      json.RawMessage   `json:"finding_id"`
-	IDs            []json.RawMessage `json:"finding_ids"`
-	CaseID         json.RawMessage   `json:"case_id"`
-	Version        int64             `json:"version"`
-	Title          string            `json:"title"`
-	Reason         string            `json:"reason"`
-	Report         string            `json:"report"`
-	Severity       string            `json:"severity"`
-	SeverityReason string            `json:"severity_reason"`
-	Page           int               `json:"page"`
+	TaskID         json.RawMessage     `json:"task_id"`
+	FindingID      json.RawMessage     `json:"finding_id"`
+	IDs            []json.RawMessage   `json:"finding_ids"`
+	CaseID         json.RawMessage     `json:"case_id"`
+	Filters        *findingCaseFilters `json:"filters"`
+	Version        int64               `json:"version"`
+	Title          string              `json:"title"`
+	Reason         string              `json:"reason"`
+	Report         string              `json:"report"`
+	Severity       string              `json:"severity"`
+	SeverityReason string              `json:"severity_reason"`
+	Page           int                 `json:"page"`
 }
 
 func (a findingCaseRequest) ids() []int64 {
@@ -326,7 +338,7 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		}
 		items, total, strongTotal, err := s.m.pg.FindingCaseCandidates(fid, page, 20, scopes...)
 		return map[string]any{"items": items, "total": total, "strong_total": strongTotal, "page": page, "page_size": 20,
-			"note": "按分数排序；weak 表示未同时具备同漏洞类型和资产重叠，请结合 hit_reasons 核对，仅作参考，通常不应据此建议归并"}, err
+			"note": "按分数排序；weak 表示未同时具备同漏洞类型和资产重叠，请结合 hit_reasons 核对，仅作参考，不能仅凭此归并"}, err
 	case "get_finding_record":
 		f, err := s.m.pg.GetFinding(fid)
 		if err != nil {
@@ -391,13 +403,14 @@ func (s *Server) seedFindingCaseTools() {
 	if err != nil || a == nil {
 		return
 	}
-	const flag = "finding_case_tools_v3_review"
+	const flag = "finding_case_tools_v4_conservative_merge"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
 	names := []string{}
 	previous, _, _ := s.m.pg.GetSetting("finding_case_tools_v1")
-	// v3 refreshes descriptions and schemas without repeating the v2 binding migration.
+	// v4 refreshes conservative-merge descriptions/schemas without replaying the v2 binding migration.
+	legacyAutoMerge, _, _ := s.m.pg.GetSetting("finding_case_tools_v4_auto_merge")
 	previousReview, _, _ := s.m.pg.GetSetting("finding_case_tools_v2_review")
 	for _, t := range s.findingCaseTools() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -414,6 +427,19 @@ func (s *Server) seedFindingCaseTools() {
 			names = append(names, t.Name())
 		}
 	}
+	if legacyAutoMerge == "true" {
+		// The upstream migration disabled the suggestion tool. Our conservative
+		// flow keeps it available and never discards pending human-review rows.
+		result, err := s.m.pg.Exec(`UPDATE tools SET enabled=true,updated_at=now() WHERE key='suggest_finding_merge' AND system`)
+		if err != nil {
+			log.Printf("[finding-cases] restore suggest_finding_merge failed: %v", err)
+			return
+		}
+		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+			log.Printf("[finding-cases] restore suggest_finding_merge: tool row missing")
+			return
+		}
+	}
 	if previousReview != "true" {
 		if err := s.m.pg.AddAgentToToolBinding("reporter", names); err != nil {
 			return
@@ -422,18 +448,32 @@ func (s *Server) seedFindingCaseTools() {
 			return
 		}
 	}
+	_ = s.m.pg.SetSetting("finding_case_tools_v3_review", "true")
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 const findingCaseReviewTaskMessage = "人工选择整理（只读原始记录）：本任务所选 finding_ids=%s。逐条读取已有报告，仅判断同一实际根因；根因明确相同则直接归并。只有证据指向相同端点、处理器/后端组件、参数或缺失检查等具体共同点，但缺少确认共同根因的关键证据时，才提交一个覆盖2..20条同任务疑似成员的分组，不要拆成两两建议；仅类型或资产相同不足以建议，没有具体共同点时保持 independent，不要因为不确定就提交建议。证据表明属于不同代码路径时可判 independent。已有或新建组应尽力更新统一报告；统一报告暂缺或待更新不阻塞 complete_finding_case_review，可由后续运行或人工补齐。禁止生成或覆盖原始报告、改评级状态、补绑证据，不归并未选记录，不探测目标，遵守人工否决。结束前调用 complete_finding_case_review 提交逐条判断并通过验收。"
 
+const maxAutoReviewPerTask = 200
+
 func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 	var a findingCaseRequest
-	if !decodeCaseRequest(w, r, &a) {
-		return
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, 400, "无效请求正文")
+			return
+		}
 	}
 	ids := a.ids()
-	if cid := parseProfileID(a.CaseID); cid > 0 {
+	explicitCase := len(a.CaseID) > 0
+	explicitIDs := len(a.IDs) > 0
+	if explicitCase {
+		cid := parseProfileID(a.CaseID)
+		if cid <= 0 {
+			writeErr(w, 400, "漏洞组不可用")
+			return
+		}
 		c, err := s.m.pg.GetFindingCase(cid)
 		if err != nil || c == nil || !c.Active {
 			writeErr(w, 400, "漏洞组不可用")
@@ -452,63 +492,136 @@ func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 		for _, f := range fs {
 			ids = append(ids, f.ID)
 		}
+		if len(ids) == 0 {
+			writeErr(w, 400, "漏洞组没有可整理的原始上报")
+			return
+		}
+	} else if explicitIDs {
+		if len(ids) == 0 || len(ids) > maxAutoReviewPerTask {
+			writeErr(w, 400, "请选择1至200条原始上报")
+			return
+		}
 	}
-	if len(ids) == 0 || (len(a.CaseID) == 0 && len(ids) > 200) {
-		writeErr(w, 400, "请选择1至200条原始上报")
-		return
-	}
+
 	reporter, err := s.m.pg.GetAgentByKey("reporter")
 	if err != nil || reporter == nil || !reporter.Enabled {
 		writeErr(w, http.StatusConflict, "报告 Agent 未启用")
 		return
 	}
+	autoMode := !explicitCase && !explicitIDs
 	batches := map[int64][]int64{}
-	for _, fid := range ids {
-		f, err := s.m.pg.FindingCaseSummary(fid)
-		if err != nil || f == nil || f.TaskID == nil {
-			writeErr(w, 400, "所选漏洞来源任务不可用")
-			return
-		}
-		batches[*f.TaskID] = append(batches[*f.TaskID], fid)
-	}
-	// Validate and snapshot every source before starting any batch.
 	taskContexts := map[int64]triggeredRun{}
-	for taskID := range batches {
-		t, ok := s.m.Task(i64s(taskID))
-		if !ok {
-			writeErr(w, http.StatusConflict, "任务不可用")
-			return
-		}
-		// 与 finding_report/finding_retests 同口径：按任务解析可用模型
-		//（全局激活/Agent 绑定/任务链），避免仅绑定/任务链部署下的静默丢弃。
-		if s.resolveChatAgentForTask(&db.Conversation{AgentKey: "reporter"}, &taskID) == nil {
-			writeErr(w, http.StatusServiceUnavailable, s.chatUnavailableReason())
-			return
-		}
+	var reservations []db.FindingCaseReviewReservation
+	skippedBusy := 0
 
-		taskContexts[taskID] = triggeredRun{taskDesc: t.Description, taskGoal: t.Goal}
+	if autoMode {
+		var filter db.FindingFilter
+		if a.Filters != nil {
+			filter = db.FindingFilter{
+				Severity:   normFilter(a.Filters.Severity),
+				Status:     normFilter(a.Filters.Status),
+				VulnClass:  normFilter(a.Filters.VulnClass),
+				TaskID:     normFilter(a.Filters.TaskID),
+				Query:      a.Filters.Query,
+				From:       strings.TrimSpace(a.Filters.From),
+				To:         strings.TrimSpace(a.Filters.To),
+				AssetScope: strings.TrimSpace(a.Filters.AssetScope),
+			}
+		} else {
+			filter = findingFilterFromQuery(r.URL.Query())
+		}
+		if tid := parseProfileID(a.TaskID); tid > 0 && filter.TaskID == "" {
+			filter.TaskID = i64s(tid)
+		}
+		byTask, err := s.m.pg.ListFindingIDsByTask(filter, maxAutoReviewPerTask)
+		if err != nil {
+			caseHTTPError(w, err)
+			return
+		}
+		for taskID, fids := range byTask {
+			if len(fids) < 2 {
+				continue
+			}
+			t, ok := s.m.Task(i64s(taskID))
+			if !ok {
+				continue
+			}
+			batches[taskID] = fids
+			taskContexts[taskID] = triggeredRun{taskDesc: t.Description, taskGoal: t.Goal}
+			// Automatic review must not reserve and queue a run with no model.
+			if s.resolveChatAgentForTask(&db.Conversation{AgentKey: "reporter"}, &taskID) == nil {
+				writeErr(w, http.StatusConflict, s.chatUnavailableReason())
+				return
+			}
+		}
+		if len(batches) == 0 {
+			writeJSON(w, 200, map[string]any{"runs": []map[string]any{}, "skipped_busy": 0})
+			return
+		}
+		reservations, skippedBusy, err = s.m.pg.CreateAutoFindingCaseReviews(r.Context(), batches)
+		if err != nil {
+			caseHTTPError(w, err)
+			return
+		}
+	} else {
+		for _, fid := range ids {
+			f, err := s.m.pg.FindingCaseSummary(fid)
+			if err != nil || f == nil || f.TaskID == nil {
+				writeErr(w, 400, "所选漏洞来源任务不可用")
+				return
+			}
+			batches[*f.TaskID] = append(batches[*f.TaskID], fid)
+		}
+		// Validate and snapshot every source before starting any batch.
+		for taskID := range batches {
+			t, ok := s.m.Task(i64s(taskID))
+			if !ok {
+				writeErr(w, 409, "任务不可用")
+				return
+			}
+			taskContexts[taskID] = triggeredRun{taskDesc: t.Description, taskGoal: t.Goal}
+			// 与 finding_report/finding_retests 同口径：按任务解析可用模型。
+			if s.resolveChatAgentForTask(&db.Conversation{AgentKey: "reporter"}, &taskID) == nil {
+				writeErr(w, http.StatusServiceUnavailable, s.chatUnavailableReason())
+				return
+			}
+		}
+		reservations, err = s.m.pg.CreateFindingCaseReviews(r.Context(), batches)
+		if err != nil {
+			caseHTTPError(w, err)
+			return
+		}
 	}
-	reservations, err := s.m.pg.CreateFindingCaseReviews(r.Context(), batches)
-	if err != nil {
-		caseHTTPError(w, err)
-		return
-	}
+
 	runs := []map[string]any{}
 	for _, reservation := range reservations {
 		taskID, fids := reservation.TaskID, reservation.FindingIDs
 		taskContext := taskContexts[taskID]
 		raw, _ := json.Marshal(fids)
 		msg := fmt.Sprintf(findingCaseReviewTaskMessage, raw)
-		item := triggeredRun{agentKey: "reporter", title: "漏洞整理 · task#" + i64s(taskID), message: msg, taskID: taskID, taskDesc: taskContext.taskDesc, taskGoal: taskContext.taskGoal, conversationID: reservation.ConversationID}
+		title := "漏洞整理 · task#" + i64s(taskID)
+		if autoMode {
+			title = "AI 漏洞合并 · task#" + i64s(taskID)
+		}
+		item := triggeredRun{agentKey: "reporter", title: title, message: msg, taskID: taskID, taskDesc: taskContext.taskDesc, taskGoal: taskContext.taskGoal, conversationID: reservation.ConversationID}
 		cfg := s.readTriggerBehavior("reporter")
 		s.queueMu.Lock()
+		if s.triggerCfg == nil {
+			s.triggerCfg = map[string]triggerBehavior{}
+		}
+		if s.triggerQ == nil {
+			s.triggerQ = map[string][]triggeredRun{}
+		}
+		if s.triggerActive == nil {
+			s.triggerActive = map[string]int{}
+		}
 		s.triggerCfg["reporter"] = cfg
 		s.triggerQ["reporter"] = append(s.triggerQ["reporter"], item)
 		s.pumpLocked("reporter")
 		s.queueMu.Unlock()
 		runs = append(runs, map[string]any{"conversation_id": reservation.ConversationID, "task_id": i64s(taskID)})
 	}
-	writeJSON(w, 202, map[string]any{"runs": runs})
+	writeJSON(w, 202, map[string]any{"runs": runs, "skipped_busy": skippedBusy})
 }
 func (s *Server) caseReviewRuns(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.m.pg.Query(`SELECT conversation_id,task_id,state,error FROM finding_case_review_runs ORDER BY conversation_id DESC LIMIT 50`)

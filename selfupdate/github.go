@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/httpidentity"
 )
 
 // neutralUserAgent 出站 UA 不带产品标识：工具特征 UA 已被 AhnLab 等公开列为封禁指纹。
@@ -128,7 +130,7 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", neutralUserAgent)
+	httpidentity.Apply(req)
 
 	resp, err := c.Do(req)
 	if err != nil {

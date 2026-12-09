@@ -156,6 +156,28 @@ type proxyProbeGate struct {
 
 const proxyProbeMinGap = 30 * time.Second
 
+// tryBegin claims the single probe flight. It reports false when a flight is
+// already running or one finished within proxyProbeMinGap — the running (or
+// just-finished) flight already decided the proxy's fate for that window, so
+// the caller must drop the hit instead of probing again.
+func (g *proxyProbeGate) tryBegin() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running || time.Since(g.lastDone) < proxyProbeMinGap {
+		return false
+	}
+	g.running = true
+	return true
+}
+
+// end releases the flight claimed by tryBegin.
+func (g *proxyProbeGate) end() {
+	g.mu.Lock()
+	g.running = false
+	g.lastDone = time.Now()
+	g.mu.Unlock()
+}
+
 // handleProxyFailure is invoked from the tool-result emit hot path when a dial
 // failure signature shows up in tool output. Everything below may probe (pool
 // path, plain path — up to 10s each), so the whole decision runs on the gate's
@@ -164,20 +186,11 @@ func (s *Server) handleProxyFailure(taskID string, cause error) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	s.proxyProbeGate.mu.Lock()
-	if s.proxyProbeGate.running || time.Since(s.proxyProbeGate.lastDone) < proxyProbeMinGap {
-		s.proxyProbeGate.mu.Unlock()
+	if !s.proxyProbeGate.tryBegin() {
 		return
 	}
-	s.proxyProbeGate.running = true
-	s.proxyProbeGate.mu.Unlock()
 	go func() {
-		defer func() {
-			s.proxyProbeGate.mu.Lock()
-			s.proxyProbeGate.running = false
-			s.proxyProbeGate.lastDone = time.Now()
-			s.proxyProbeGate.mu.Unlock()
-		}()
+		defer s.proxyProbeGate.end()
 		if s.handleProxyPoolFailure(cause) {
 			return
 		}
@@ -229,15 +242,28 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 }
 
 func (s *Server) handleProxyTrafficFailure(cause error) {
-	if s.handleProxyPoolFailure(cause) {
+	// Cheap classification first: ordinary target-side failures must not claim the
+	// probe gate (they would otherwise burn its quiet window for a real proxy
+	// outage).
+	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
+	// The MITM upstream callback fires one goroutine per failed request, so a
+	// burst would otherwise run a pool probe (10s) plus an egress probe per
+	// target (2×10s) per request. Share the tool-path gate: one flight at a time,
+	// and hits inside its quiet window are dropped.
+	if !s.proxyProbeGate.tryBegin() {
+		return
+	}
+	defer s.proxyProbeGate.end()
+	if s.handleProxyPoolFailure(cause) {
 		return
 	}
 	// Confirm the saved global proxy itself before pausing. MITM RequestError can
 	// also represent a target-side failure, and those must not pause a task.
-	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	// runProxyProbe keeps the production path identical (it falls back to
+	// probeEgress) while letting tests inject the probe.
+	if probe := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
 		return
 	}
 	for _, t := range s.m.List() {
@@ -250,13 +276,19 @@ func (s *Server) handleProxyTrafficFailure(cause error) {
 }
 
 func (s *Server) handleProxyToolFailure(ctx context.Context, cause error) {
-	if s.handleProxyPoolFailure(cause) {
-		return
-	}
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	// Same gate as the emit/traffic paths: a burst of tool failures must not
+	// stack pool + egress probes per failure.
+	if !s.proxyProbeGate.tryBegin() {
+		return
+	}
+	defer s.proxyProbeGate.end()
+	if s.handleProxyPoolFailure(cause) {
+		return
+	}
+	if probe := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
 		return
 	}
 	if info := agent.RunInfoFrom(ctx); info.TaskID > 0 {

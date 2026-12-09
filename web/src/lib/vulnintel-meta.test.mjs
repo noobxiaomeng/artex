@@ -559,7 +559,7 @@ test("设置卡的表单与补丁：只发改动过的字段；NVD 的 key 只�
 
 test("系统设置页的「漏洞情报」卡：挂在「网络与工具」下，搜索「漏洞情报」能搜到；改设置走漏洞情报的接口", () => {
   const page = readFileSync(new URL("../app/(main)/system/settings/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /isSettingVisible\("network", "漏洞情报[^"]*"\) \? <VulnIntelCard \/> : null/);
+  assert.match(page, /isSettingVisible\("network", t\("settings\.keywords\.vulnIntel"\)\) \? <VulnIntelCard \/> : null/);
   assert.match(page, /import \{ VulnIntelCard \} from "\.\/_components\/vulnintel-card";/);
   const card = readFileSync(
     new URL("../app/(main)/system/settings/_components/vulnintel-card.tsx", import.meta.url),
@@ -646,6 +646,8 @@ test("状态回包的形状不对时报错，不是永远转「读取同步状�
 test("漏洞情报页带着 NVD 要求的声明（源码钉子）", () => {
   // NVD 的使用条款：用它的 API 的产品要在应用里醒目地写上这句（nvd.nist.gov/developers/start-here）。
   const page = readFileSync(new URL("../app/(main)/function/vulnintel/page.tsx", import.meta.url), "utf8");
-  // JSX 里的换行渲染成一个空格，断言放得过换行。
-  assert.match(page, /This product uses the NVD API but is not endorsed or\s+certified by the NVD\./);
+  assert.match(page, /ui\("vulnintel\.nvdNotice"\)/);
+  // 英文声明同时保留在中文资源中，满足 NVD 的展示要求。
+  const dictionary = readFileSync(new URL("../i18n/vulnintel-ui-messages.ts", import.meta.url), "utf8");
+  assert.match(dictionary, /This product uses the NVD API but is not endorsed or certified by the NVD\./);
 });

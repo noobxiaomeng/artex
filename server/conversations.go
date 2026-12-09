@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -63,6 +64,7 @@ func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.fillConversationSandboxes(cs)
 	items := make([]conversationListItem, 0, len(cs))
 	s.chatMu.Lock()
 	for _, c := range cs {
@@ -126,6 +128,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.fillConversationSandbox(c)
 	writeJSON(w, 200, c)
 }
 
@@ -217,6 +220,7 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "conversation not found")
 		return
 	}
+	s.fillConversationSandbox(updated)
 	writeJSON(w, 200, updated)
 }
 
@@ -230,6 +234,14 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	if err := pg.DeleteConversation(c.ID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	s.forgetBoundRun(c.ID)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		go func(sessionID string) {
+			rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = mgr.Remove(rctx, sandbox.Target{Scope: sandbox.ScopeSession, OwnerID: sessionID})
+		}(s.convBusyKey(c.ID))
 	}
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
@@ -291,6 +303,19 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for _, id := range deleted {
+		s.forgetBoundRun(id)
+	}
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && len(deleted) > 0 {
+		deletedCopy := append([]int64(nil), deleted...)
+		go func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			for _, id := range deletedCopy {
+				_ = mgr.Remove(rctx, sandbox.Target{Scope: sandbox.ScopeSession, OwnerID: s.convBusyKey(id)})
+			}
+		}()
 	}
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
@@ -513,11 +538,13 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	}
 	_ = pg.TouchConversation(c.ID)
 
-	// Append the uploaded files' ABSOLUTE paths so the ChatAgent opens them with its
-	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
-	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
-	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
+	// Append the uploaded files' paths so the ChatAgent opens them with its
+	// Read/Bash tools. In Docker sandbox mode the session directory is mounted
+	// at /workspace, so emit container paths (/workspace/uploads/...).
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		baseDir = sandbox.ContainerWorkDir
+	}
 	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, 0, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
@@ -538,7 +565,8 @@ func autoTitleIsUsable(generated string) bool {
 // busyKey clears when the run ends (best-effort in-flight marker).
 //
 // taskID > 0 表示这个会话挂在一个任务上（触发式运行、复测、拓扑梳理）：起跑前必须装上
-// 该任务的档位 Runtime（见 runConversationTurn）。taskID == 0 是不挂任务的独立会话，
+// 该任务的档位 Runtime（见 runConversationTurn）。这个任务只在首轮的入参里，所以记下来
+// （进程内登记表 + 会话行）供之后的追问轮用（见 conversationBoundTasks）。taskID == 0 是不挂任务的独立会话，
 // 没有档位、按通用行为跑——这是已知边界（设计未要求给独立会话套档位），不是遗漏。
 func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, taskID int64, userMessage ...string) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
@@ -547,6 +575,7 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, taskID
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
+	s.rememberRunTasks(c.ID, taskID, nil)
 	go s.runConversationTurn(ctx, cancel, c, msg, busyKey, taskID)
 }
 
@@ -574,9 +603,25 @@ func (s *Server) conversationProfileError(c *db.Conversation, summary string) {
 // run ends (clearing busyKey). runConversation wraps it in a goroutine for the
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, taskID int64) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey, taskID)
+func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, run triggeredRun, presetTarget ...sandbox.Target) {
+	ctx, cancel := s.conversationSyncContext(c.ID, busyKey, run, presetTarget)
+	s.runConversationTurn(ctx, cancel, c, msg, busyKey, run.taskID)
+}
+
+// conversationSyncContext builds the ctx of a synchronous conversation turn.
+// A merged run is bound to several tasks at once, while its interception context
+// is tagged with only the first; the full list travels beside it. Every
+// task-bound run is kept for the follow-up turns of that conversation.
+func (s *Server) conversationSyncContext(conversationID int64, busyKey string, run triggeredRun, presetTarget []sandbox.Target) (context.Context, context.CancelCauseFunc) {
+	ctx, cancel := s.conversationRunContext(conversationID, busyKey)
+	if len(presetTarget) > 0 && presetTarget[0].Valid() {
+		ctx = sandbox.WithTarget(ctx, presetTarget[0])
+	}
+	s.rememberRunTasks(conversationID, run.taskID, run.taskIDs)
+	if len(run.taskIDs) > 1 {
+		ctx = withBoundTasks(ctx, run.taskIDs)
+	}
+	return ctx, cancel
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -599,11 +644,24 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 // 装好 Runtime 之后再把任务号放进去：chatGuard 的范围闸门与档位路径闸门都按 ctx 上的
 // 任务号判，不带任务号的话执行期这两道闸门对任务级会话等于不存在。
 //
-// 不挂任务的会话（taskID == 0）原样返回 ctx：没有档位，闸门也不判。任务行已不存在
-// （sql.ErrNoRows）时同样原样返回——退化为「无档位会话」，而不是把合法的历史会话永久
-// 拒掉。其余错误原样返回，由调用方拒绝这一轮。
+// 不挂任务的会话（taskID == 0）不装档位、闸门也不判，但流量可见范围仍按这个会话绑定的
+// 任务定（进程内记住的任务集合、会话行上存下的任务集合、存下的任务沙箱绑定、或它记下的报告 / 复测 / 整理运行所属的任务）。
+// 任务行已不存在（sql.ErrNoRows）时档位同样退回「无档位会话」，而不是把合法的历史会话
+// 永久拒掉——流量范围仍限在那个任务上（已在任务集合里的原样保留，不在的并进去）。其余错误
+// 原样返回，由调用方拒绝这一轮。
 func (s *Server) conversationTurnContext(ctx context.Context, c *db.Conversation, taskID int64) (context.Context, error) {
 	if taskID <= 0 {
+		// 人工追问轮没有触发时的任务号。这个会话若绑在任务上（进程内记住的任务集合、
+		// 会话行上存下的任务集合、存下的任务沙箱绑定、或它记下的报告 / 复测 / 整理运行所属的任务），流量可见范围仍是那些任务；
+		// 读不出来就拒读流量，不当成纯会话放行。
+		tasks, err := s.conversationBoundTasks(c)
+		switch {
+		case err != nil:
+			log.Printf("[conv %d] 读取会话绑定的任务失败，本轮拒读流量: %v", c.ID, err)
+			ctx = withTrafficRefusal(ctx, "会话的任务归属读取失败，已拒绝读取流量")
+		case len(tasks) > 0:
+			ctx = withBoundTasks(ctx, tasks)
+		}
 		return ctx, nil
 	}
 	id := strconv.FormatInt(taskID, 10)
@@ -616,7 +674,9 @@ func (s *Server) conversationTurnContext(ctx context.Context, c *db.Conversation
 	profileCtx, err := profileRuntimeForStart(ctx, s.profileDB(), t)
 	if errors.Is(err, sql.ErrNoRows) {
 		log.Printf("[conv %d] 任务 #%d 已不存在，本轮按无档位会话运行", c.ID, taskID)
-		return ctx, nil
+		// 档位退回无档位会话，但这一轮仍是为这个任务触发的：流量范围照旧限在它上；
+		// 已在任务集合里（合并运行）就原样保留，不在就并进去，不让首个任务把其余的遮掉。
+		return withBoundTask(ctx, taskID), nil
 	}
 	if err != nil {
 		return nil, err
@@ -724,6 +784,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		webSearch = a.WebSearch
 	}
 	sessionID := s.convBusyKey(c.ID) // "conv-<id>" transcript session
+	ctx = s.ensureConversationSandbox(ctx, c)
 	emit := func(rec db.Activity) {
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
@@ -1025,6 +1086,8 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		message:   b.String(),
 		taskID:    first.taskID,
 		mergeable: true,
+		multiTask: len(order) > 1,
+		taskIDs:   order,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
 }
@@ -1065,7 +1128,26 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey, item.taskID)
+	target := sandboxTargetForTrigger(item.agentKey, item.taskID, item.multiTask, c.ID)
+	if err := pg.SetConversationSandbox(c.ID, string(target.Scope), target.OwnerID); err != nil {
+		log.Printf("[trigger] save sandbox binding for conv %d failed: %v", c.ID, err)
+	} else {
+		c.SandboxScope = string(target.Scope)
+		c.SandboxOwnerID = target.OwnerID
+	}
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && target.Valid() {
+		s.runConversationSync(c, msg, busyKey, item, target)
+		if target.Scope == sandbox.ScopeTask {
+			if t, ok := s.m.Task(target.OwnerID); !ok || s.resolvedTaskStatus(t) != "running" {
+				mgr.RequestIdleStop(target)
+			}
+		} else {
+			// Triggered one-shot sessions (no bound task) do not need to sit idle for 20m.
+			mgr.RequestIdleStop(target)
+		}
+		return
+	}
+	s.runConversationSync(c, msg, busyKey, item)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

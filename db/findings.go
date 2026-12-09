@@ -9,7 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // DBFinding is a row in the standalone findings table. It persists across task
@@ -37,6 +39,7 @@ type DBFinding struct {
 	Worker               string
 	AssetIDs             []int64
 	Status               string
+	Remark               string // 人工备注
 	Report               string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
 	CreatedAt            time.Time
@@ -131,6 +134,9 @@ func ValidSeverity(s string) bool {
 	return false
 }
 
+// MaxFindingRemarkRunes is the maximum rune count allowed for a finding remark.
+const MaxFindingRemarkRunes = 2000
+
 // AddFinding inserts a finding into the standalone findings table. taskID and
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
 // vulnclass). Returns the new finding id.
@@ -183,7 +189,7 @@ func (d *DB) SetFindingProvenance(p *FindingProvenance) error {
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
-		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
+		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.remark, ''), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
 	COALESCE(f.intake_status, 'unevaluated'), COALESCE(f.intake_reason, ''),
@@ -201,7 +207,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 			&f.IntakeStatus, &f.IntakeReason, &f.CVSS4Vector, &f.CVSS4Score, &f.CVSS4Nomenclature, &f.CVE, &f.KEV, &f.KEVAdded); err != nil {
 			return nil, err
 		}
@@ -337,8 +343,9 @@ func (f FindingFilter) where() (string, []any) {
 			f.vulnclass ILIKE %s ESCAPE '\' OR
 			f.summary ILIKE %s ESCAPE '\' OR
 			f.evidence ILIKE %s ESCAPE '\' OR
+			COALESCE(f.remark, '') ILIKE %s ESCAPE '\' OR
 			COALESCE(f.report, '') ILIKE %s ESCAPE '\'
-		)`, placeholder, placeholder, placeholder, placeholder, placeholder))
+		)`, placeholder, placeholder, placeholder, placeholder, placeholder, placeholder))
 	}
 	if len(conds) == 0 {
 		return "", args
@@ -652,7 +659,7 @@ func (d *DB) listFindingsForExport(f FindingFilter, ids []int64, srcOnly bool) (
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 			&f.IntakeStatus, &f.IntakeReason, &f.CVSS4Vector, &f.CVSS4Score, &f.CVSS4Nomenclature, &f.CVE, &f.KEV, &f.KEVAdded, &f.Report); err != nil {
 			return nil, err
@@ -830,7 +837,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
+		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 		&f.IntakeStatus, &f.IntakeReason, &f.CVSS4Vector, &f.CVSS4Score, &f.CVSS4Nomenclature, &f.CVE, &f.KEV, &f.KEVAdded, &f.Report, &reportConv)
 	if err == sql.ErrNoRows {
@@ -857,32 +864,68 @@ func (d *DB) SetFindingReportConversationID(findingID, conversationID int64) err
 }
 
 // ResolveFindingReportConversation backfills links for reports generated before
-// report_conversation_id was persisted.
+// report_conversation_id was persisted. Only an exact report title or the quoted
+// finding_id in a report_finding tool result is an unambiguous source.
 func (d *DB) ResolveFindingReportConversation(findingID int64) (*int64, error) {
-	var id int64
-	err := d.QueryRow(`SELECT c.id FROM conversations c
-	JOIN conversation_activities a ON a.conversation_id=c.id
-	WHERE c.agent_key='reporter' AND (
-	 c.title = '漏洞报告 · finding#' || $1::text OR
-	 c.title ILIKE '%finding#' || $1::text || '%' OR
-	 a.detail ILIKE '%finding_id=' || $1::text || '%' OR
-	 a.detail ILIKE '%"finding_id":' || $1::text || '%'
-	)
-	ORDER BY CASE WHEN EXISTS (
-		SELECT 1 FROM conversation_activities r
-		WHERE r.conversation_id=c.id AND (r.tool='update_finding_report' OR r.summary ILIKE 'finding % report updated%')
-	) THEN 0 ELSE 1 END,
-	c.created_at ASC, c.id ASC LIMIT 1`, findingID).Scan(&id)
-	if err == sql.ErrNoRows {
+	if reportConvMissed(findingID) {
 		return nil, nil
 	}
+	idText := strconv.FormatInt(findingID, 10)
+	rows, err := d.Query(`SELECT DISTINCT c.id FROM conversations c
+WHERE c.agent_key='reporter' AND (
+ c.title = '漏洞报告 · finding#' || $1 OR
+ EXISTS (SELECT 1 FROM conversation_activities a
+   WHERE a.conversation_id=c.id AND a.tool='report_finding' AND a.kind='tool_result'
+     AND a.detail LIKE '%"finding_id":"' || $1 || '"%')
+)
+ORDER BY 1 LIMIT 2`, idText)
 	if err != nil {
 		return nil, err
 	}
-	if err := d.SetFindingReportConversationID(findingID, id); err != nil {
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return &id, nil
+	if len(ids) != 1 {
+		noteReportConvMiss(findingID)
+		return nil, nil
+	}
+	if err := d.SetFindingReportConversationID(findingID, ids[0]); err != nil {
+		return nil, err
+	}
+	return &ids[0], nil
+}
+
+// reportConvMisses avoids rescanning conversations after an unsuccessful lookup.
+var reportConvMisses = struct {
+	sync.Mutex
+	seen map[int64]struct{}
+}{seen: map[int64]struct{}{}}
+
+const reportConvMissCap = 2048
+
+func reportConvMissed(findingID int64) bool {
+	reportConvMisses.Lock()
+	defer reportConvMisses.Unlock()
+	_, ok := reportConvMisses.seen[findingID]
+	return ok
+}
+
+func noteReportConvMiss(findingID int64) {
+	reportConvMisses.Lock()
+	defer reportConvMisses.Unlock()
+	if len(reportConvMisses.seen) >= reportConvMissCap {
+		reportConvMisses.seen = map[int64]struct{}{}
+	}
+	reportConvMisses.seen[findingID] = struct{}{}
 }
 
 // DeleteFinding removes a finding entirely: the standalone findings row and its
@@ -908,6 +951,135 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 			}
 		}
 		n = 1
+		return nil
+	})
+	return
+}
+
+// DeleteFindings bulk-removes findings matching either an explicit id list
+// (when ids is non-empty, ignoring f) or a FindingFilter (empty f = all
+// findings). Like DeleteFinding, each deleted finding's originating
+// exploration node (kind='finding') is also removed inside the same evidence
+// transaction so the findings list, per-task 发现 Tab, and exploration graph
+// stay consistent. Returns the number of findings deleted.
+func (d *DB) DeleteFindings(ctx context.Context, f FindingFilter, ids []int64) (deleted int64, err error) {
+	var scoped FindingFilter
+	var uniqueIDs []int64
+	if len(ids) > 0 {
+		seen := make(map[int64]struct{}, len(ids))
+		for _, id := range ids {
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+		if len(uniqueIDs) == 0 {
+			return 0, nil
+		}
+	} else {
+		scoped, err = d.applyAssetScope(f)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		deleted = 0
+		var (
+			rows *sql.Rows
+			qerr error
+		)
+		if len(uniqueIDs) > 0 {
+			rows, qerr = tx.QueryContext(ctx, `SELECT f.id, f.task_id FROM findings f WHERE f.id = ANY($1::bigint[]) ORDER BY f.id ASC`, uniqueIDs)
+		} else {
+			where, args := scoped.where()
+			rows, qerr = tx.QueryContext(ctx, `SELECT f.id, f.task_id FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where+` ORDER BY f.id ASC`, args...)
+		}
+		if qerr != nil {
+			return qerr
+		}
+		var targetIDs []int64
+		taskSet := map[int64]struct{}{}
+		for rows.Next() {
+			var id int64
+			var taskID sql.NullInt64
+			if err := rows.Scan(&id, &taskID); err != nil {
+				rows.Close()
+				return err
+			}
+			targetIDs = append(targetIDs, id)
+			if taskID.Valid && taskID.Int64 > 0 {
+				taskSet[taskID.Int64] = struct{}{}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(targetIDs) == 0 {
+			return nil
+		}
+
+		taskIDs := make([]int64, 0, len(taskSet))
+		for tid := range taskSet {
+			taskIDs = append(taskIDs, tid)
+		}
+		sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
+		for _, tid := range taskIDs {
+			if err := LockTaskEvidenceTx(tx, tid); err != nil {
+				return err
+			}
+		}
+
+		lockRows, err := tx.QueryContext(ctx, `SELECT id FROM findings WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE`, targetIDs)
+		if err != nil {
+			return err
+		}
+		for lockRows.Next() {
+		}
+		if err := lockRows.Err(); err != nil {
+			lockRows.Close()
+			return err
+		}
+		if err := lockRows.Close(); err != nil {
+			return err
+		}
+
+		delRows, err := tx.QueryContext(ctx, `DELETE FROM findings WHERE id = ANY($1::bigint[]) RETURNING node_id`, targetIDs)
+		if err != nil {
+			return err
+		}
+		var nodeIDs []int64
+		for delRows.Next() {
+			var nodeID sql.NullInt64
+			if err := delRows.Scan(&nodeID); err != nil {
+				delRows.Close()
+				return err
+			}
+			deleted++
+			if nodeID.Valid {
+				nodeIDs = append(nodeIDs, nodeID.Int64)
+			}
+		}
+		if err := delRows.Err(); err != nil {
+			delRows.Close()
+			return err
+		}
+		if err := delRows.Close(); err != nil {
+			return err
+		}
+		if len(nodeIDs) > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id = ANY($1::bigint[]) AND kind='finding'`, nodeIDs); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	return
@@ -949,15 +1121,22 @@ RETURNING (SELECT status FROM old)`, status, id).Scan(&from)
 
 // BatchSetFindingStatus 批量更新处置状态（复核工作流：把成片的 pending 一次
 // confirmed/ignored/false_positive）。返回实际更新行数；调用方负责 status 合法性。
-func (d *DB) BatchSetFindingStatus(ids []int64, status string) (int64, error) {
-	// Timeline first (it reads the pre-update status), then the write itself.
-	_, _ = d.Exec(`INSERT INTO finding_events(finding_id, task_id, actor, kind, from_value, to_value)
-SELECT id, task_id, 'system', 'status_changed', status, $1 FROM findings WHERE id = ANY($2)`, status, ids)
-	res, err := d.Exec(`UPDATE findings SET status=$1, intake_auto_ignored=false WHERE id = ANY($2)`, status, ids)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+// BatchSetFindingStatus 批量更新处置状态，整批一个事务：状态、时间线与通知事件一起提交。
+func (d *DB) BatchSetFindingStatus(ctx context.Context, ids []int64, status string) (int64, error) {
+	var updated int64
+	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			_, _, changed, _, err := SetFindingStatusTx(ctx, tx, id, status)
+			if err != nil {
+				return err
+			}
+			if changed {
+				updated++
+			}
+		}
+		return nil
+	})
+	return updated, err
 }
 
 // SetFindingIntake 写入 SRC 收录裁决（独立字段）。actor 见 SetFindingIntakeBy。
@@ -973,6 +1152,40 @@ func (d *DB) SetFindingIntake(id int64, status, reason string) error {
 //   - eligible：撤销上一步的自动忽略（intake_auto_ignored 且仍是 ignored 的
 //     回退为 pending）。人工显式置的 ignored（无标记）永不回退。
 func (d *DB) SetFindingIntakeBy(id int64, status, reason, actor string) error {
+	_, missing, err := d.BatchSetFindingIntakeBy(context.Background(), []int64{id}, status, reason, actor)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return ErrFindingNotFound
+	}
+	return nil
+}
+
+// BatchSetFindingIntakeBy 批量写入 SRC 收录裁决；中途任何失败整批回滚。
+func (d *DB) BatchSetFindingIntakeBy(ctx context.Context, ids []int64, status, reason, actor string) (int64, []int64, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+	var updated int64
+	var missing []int64
+	for _, id := range ids {
+		if err := SetFindingIntakeByTx(ctx, tx, id, status, reason, actor); err != nil {
+			if errors.Is(err, ErrFindingNotFound) {
+				missing = append(missing, id)
+				continue
+			}
+			return 0, nil, err
+		}
+		updated++
+	}
+	return updated, missing, tx.Commit()
+}
+
+// SetFindingIntakeByTx 把裁决、状态联动与时间线一起放进调用方的事务。
+func SetFindingIntakeByTx(ctx context.Context, tx *sql.Tx, id int64, status, reason, actor string) error {
 	switch status {
 	case IntakeEligible, IntakeRejected, IntakeNeedsReview, IntakeUnevaluated:
 	default:
@@ -980,20 +1193,26 @@ func (d *DB) SetFindingIntakeBy(id int64, status, reason, actor string) error {
 	}
 	var from sql.NullString
 	var taskID sql.NullInt64
-	if err := d.QueryRow(`SELECT intake_status, task_id FROM findings WHERE id=$1`, id).Scan(&from, &taskID); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRowContext(ctx, `SELECT intake_status, task_id FROM findings WHERE id=$1`, id).Scan(&from, &taskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFindingNotFound
+		}
 		return err
 	}
-	_, err := d.Exec(`UPDATE findings SET intake_status=$1, intake_reason=$2, intake_decided_at=now() WHERE id=$3`, status, reason, id)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET intake_status=$1, intake_reason=$2, intake_decided_at=now() WHERE id=$3`, status, reason, id); err != nil {
 		return err
 	}
 	switch status {
 	case IntakeRejected:
-		_, _ = d.Exec(`UPDATE findings SET status='ignored', intake_auto_ignored=true WHERE id=$1 AND status='pending'`, id)
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET status='ignored', intake_auto_ignored=true WHERE id=$1 AND status='pending'`, id); err != nil {
+			return err
+		}
 	case IntakeEligible:
-		_, _ = d.Exec(`UPDATE findings SET status='pending', intake_auto_ignored=false WHERE id=$1 AND status='ignored' AND intake_auto_ignored`, id)
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET status='pending', intake_auto_ignored=false WHERE id=$1 AND status='ignored' AND intake_auto_ignored`, id); err != nil {
+			return err
+		}
 	}
-	_ = d.InsertFindingEvent(&FindingEvent{FindingID: id, TaskID: taskID.Int64, Actor: actor, Kind: "intake_changed",
+	_ = InsertFindingEventTx(tx, &FindingEvent{FindingID: id, TaskID: taskID.Int64, Actor: actor, Kind: "intake_changed",
 		FromValue: from.String, ToValue: status, Meta: map[string]any{"reason": reason}})
 	return nil
 }
@@ -1045,6 +1264,43 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 	return d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
 }
 
+// SetFindingSummary updates one finding's summary (+ node payload sync).
+func (d *DB) SetFindingSummary(id int64, summary string) (int64, error) {
+	return d.setFindingCol(id, "summary", "summary", summary)
+}
+
+// SetFindingEvidence updates one finding's evidence text on the standalone findings row.
+func (d *DB) SetFindingEvidence(id int64, evidence string) (int64, error) {
+	res, err := d.Exec(`UPDATE findings SET evidence=$1 WHERE id=$2`, evidence, id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetFindingReport updates one finding's Markdown report and aligns report_evidence_version
+// with the current evidence_version so manual edits clear any stale-report warning.
+func (d *DB) SetFindingReport(id int64, report string) (int64, error) {
+	res, err := d.Exec(`UPDATE findings SET report=$1, report_evidence_version=evidence_version WHERE id=$2`, report, id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetFindingRemark updates one finding's manual remark. Returns rows affected.
+func (d *DB) SetFindingRemark(id int64, remark string) (int64, error) {
+	remark = strings.TrimSpace(remark)
+	if utf8.RuneCountInString(remark) > MaxFindingRemarkRunes {
+		remark = string([]rune(remark)[:MaxFindingRemarkRunes])
+	}
+	res, err := d.Exec(`UPDATE findings SET remark=$1 WHERE id=$2`, remark, id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // FindingMeta is the standalone-row data (id, triage state, anchored assets) the
 // per-task view grafts onto its exploration-node findings.
 type FindingMeta struct {
@@ -1053,6 +1309,8 @@ type FindingMeta struct {
 	ID           int64
 	Status       string
 	IntakeStatus string
+	Remark       string
+	Evidence     string
 	AssetIDs     []int64
 }
 
@@ -1071,7 +1329,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, COALESCE(intake_status,'unevaluated'), (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
+	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), COALESCE(remark,''), COALESCE(evidence,''), asset_ids, COALESCE(intake_status,'unevaluated'), (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -1081,7 +1339,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.IntakeStatus, &m.TrafficCount); err != nil {
+		if err := rows.Scan(&nid, &m.ID, &m.Status, &m.Remark, &m.Evidence, &aidsJSON, &m.IntakeStatus, &m.TrafficCount); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)

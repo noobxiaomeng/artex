@@ -244,7 +244,9 @@ func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
 	return &t, nil
 }
 
-// UpdateTaskTemplate replaces the editable fields of one preset.
+// UpdateTaskTemplate replaces the editable fields of one preset. It takes the
+// same payload as CreateTaskTemplate, so category and intercept rules travel
+// with it instead of being silently dropped.
 func (d *DB) UpdateTaskTemplate(id int64, in TaskTemplateInput) (*TaskTemplate, error) {
 	in, _, err := normalizeTaskTemplateInput(in)
 	if err != nil {
@@ -252,6 +254,8 @@ func (d *DB) UpdateTaskTemplate(id int64, in TaskTemplateInput) (*TaskTemplate, 
 	}
 	return d.PatchTaskTemplate(id, TaskTemplatePatch{
 		Name: &in.Name, Description: &in.Description, Goal: &in.Goal, Remark: &in.Remark,
+		SetCategoryID: true, CategoryID: in.CategoryID,
+		SetInterceptRules: true, InterceptRules: in.InterceptRules,
 		WorkerCount: &in.WorkerCount,
 	})
 }

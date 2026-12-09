@@ -136,9 +136,15 @@ func (s *logSinkT) add(l LogLine) {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
 	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
+	// 扇出必须在锁内完成：unsub 是「解锁后再 close(ch)」，解锁到 close 之间若有人
+	// 拿着锁外拷出来的 subs 列表发送，就会 send on closed channel。后台 goroutine
+	// （workerLoop / plannerLoop / vulnintel 循环）上没有 recover，会直接崩进程。
+	// 与 broadcast.go / update.go 同款；非阻塞 select 不会长持锁（审计 go-server-4-k1）。
 	for sub := range s.subs {
-		subs = append(subs, sub)
+		select {
+		case sub <- l:
+		default:
+		}
 	}
 	s.mu.Unlock()
 
@@ -146,13 +152,6 @@ func (s *logSinkT) add(l LogLine) {
 	if ch != nil {
 		select {
 		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
-	}
-
-	for _, sub := range subs {
-		select {
-		case sub <- l:
 		default:
 		}
 	}

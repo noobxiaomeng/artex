@@ -332,7 +332,16 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	pending, err := pg.ListPendingIntercepts()
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	var (
+		pending []db.InterceptPending
+		err     error
+	)
+	if taskID != "" {
+		pending, err = pg.ListPendingInterceptsByTask(taskID)
+	} else {
+		pending, err = pg.ListPendingIntercepts()
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -340,7 +349,45 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	if pending == nil {
 		pending = []db.InterceptPending{}
 	}
-	writeJSON(w, 200, map[string]any{"pending": pending})
+	total := len(pending)
+	if taskID != "" {
+		total, err = pg.CountTaskPendingIntercepts(taskID)
+	} else {
+		total, err = pg.CountPendingIntercepts()
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"pending": pending, "total": total, "truncated": total > len(pending),
+	})
+}
+
+func (s *Server) interceptPendingSummary(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	if taskID == "" {
+		count, err := pg.CountPendingIntercepts()
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"count": count})
+		return
+	}
+	summary, err := pg.TaskPendingInterceptSummary(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if summary.AgentNames == nil {
+		summary.AgentNames = []string{}
+	}
+	writeJSON(w, 200, summary)
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
@@ -382,7 +429,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
-		items, err := pg.ListTaskIntercepts(taskID)
+		items, err := pg.ListTaskInterceptsLimit(taskID, 200)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -394,15 +441,12 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	page, size := interceptPageParams(q)
-	items, total, err := pg.ListTaskInterceptsPage(taskID, page, size, filter)
+	res, err := pg.ListTaskInterceptsPage(taskID, page, size, filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if items == nil {
-		items = []db.InterceptApprovalRow{}
-	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+	writeInterceptPage(w, res, page, size)
 }
 
 func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
@@ -429,15 +473,33 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, size := interceptPageParams(q)
-	items, total, err := pg.ListAllInterceptsPage(page, size, filter)
+	res, err := pg.ListAllInterceptsPage(page, size, filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	writeInterceptPage(w, res, page, size)
+}
+
+func writeInterceptPage(w http.ResponseWriter, res db.InterceptApprovalPage, page, size int) {
+	items := res.Items
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+	payload := map[string]any{
+		"items":     items,
+		"total":     res.Total,
+		"has_more":  res.HasMore,
+		"page":      page,
+		"page_size": size,
+	}
+	if res.TotalApproximate {
+		payload["total_approximate"] = true
+	}
+	if res.TotalCapped {
+		payload["total_capped"] = true
+	}
+	writeJSON(w, 200, payload)
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
@@ -606,14 +668,24 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req intercept.JudgeConfig
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// Existing clients omit new fields: use the documented defaults, not every
+	// previously persisted value. Only a customized prompt needs preservation.
+	customPrompt := ""
+	if s.m != nil && s.m.interceptor != nil && s.m.interceptor.JudgePromptCustomized() {
+		customPrompt = s.m.interceptor.GetJudgeConfig().Prompt
+	}
+	req.TimeoutSeconds, req.AskTimeoutSeconds = 15, 300
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if _, present := fields["prompt"]; !present && customPrompt != "" {
+		req.Prompt = customPrompt
 	}
 	if _, present := fields["confidence_threshold"]; !present {
 		req.ConfidenceThreshold = 0.55
@@ -650,6 +722,35 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 	}
 	if err := req.ValidateRetry(); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.TimeoutSeconds == 0 {
+		req.TimeoutSeconds = 60
+	}
+	if req.AskTimeoutSeconds == 0 {
+		req.AskTimeoutSeconds = 60
+	}
+	if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 600 {
+		writeErr(w, 400, "timeout_seconds 必须在 1 到 600 之间")
+		return
+	}
+	if req.AskTimeoutSeconds < 1 || req.AskTimeoutSeconds > 86400 {
+		writeErr(w, 400, "ask_timeout_seconds 必须在 1 到 86400 之间")
+		return
+	}
+	if req.ProfileID > 0 && s.m != nil && s.m.pg != nil {
+		profile, err := s.m.pg.ProfileByID(req.ProfileID)
+		if err != nil {
+			writeErr(w, 500, "读取裁判模型配置失败")
+			return
+		}
+		if profile == nil || profile.Format == "jev" {
+			writeErr(w, 400, "裁判模型 profile 不可用")
+			return
+		}
+	}
+	if s.m == nil || s.m.interceptor == nil {
+		writeErr(w, 503, "拦截器未就绪")
 		return
 	}
 	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {

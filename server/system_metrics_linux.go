@@ -27,13 +27,25 @@ func systemMetricsSnapshot(s *Server) systemMetricsResponse {
 		s.lastCPUUse, s.lastCPUAt = use, now
 		s.metricsMu.Unlock()
 	}
-	memUsed, memTotal, memOK := cgroupMemory()
+	memoryDirs := cgroupControllerDirs("memory")
+	memoryLimit := cgroupLimit(memoryDirs, "memory.max", "memory.limit_in_bytes")
+	pidsLimit := cgroupLimit(cgroupControllerDirs("pids"), "pids.max", "pids.max")
+	memUsed, memOK := cgroupMemoryUsage(memoryDirs)
+	memTotal := memoryLimit
+	if memOK && memTotal == 0 {
+		memTotal = hostMemoryTotal()
+	}
 	root, data := diskMetric("/"), diskMetric(s.dataDir)
 	if data.TotalBytes == 0 {
 		data = root
 	}
+	limits := toolResourceLimits()
+	limits.ContainerMemoryLimitBytes = memoryLimit
+	limits.ContainerMemoryBounded = memoryLimit > 0
+	limits.ContainerPidsLimit = pidsLimit
 	return systemMetricsResponse{Scope: "container", Supported: true, Timestamp: time.Now().UTC(), Container: cpuOK || memOK,
-		CPU: metricValue{Percent: clampPercent(cpuPct)}, Memory: metricValue{UsedBytes: memUsed, TotalBytes: memTotal, Percent: percent(memUsed, memTotal)}, Disk: root, DataDisk: data}
+		CPU: metricValue{Percent: clampPercent(cpuPct)}, Memory: metricValue{UsedBytes: memUsed, TotalBytes: memTotal, Percent: percent(memUsed, memTotal)}, Disk: root, DataDisk: data,
+		Limits: limits}
 }
 
 func cgroupCPU() (uint64, float64, bool) {
@@ -67,25 +79,80 @@ func cgroupCPU() (uint64, float64, bool) {
 	return 0, 0, false
 }
 
-func cgroupMemory() (uint64, uint64, bool) {
-	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/memory"} {
-		cur, ce := readUint(filepath.Join(dir, "memory.current"))
-		max, me := readUint(filepath.Join(dir, "memory.max"))
-		if ce == nil && me == nil {
-			return cur, max, max > 0
+type controllerDirs struct {
+	root string
+	leaf string
+	v2   bool
+}
+
+func cgroupControllerDirs(controller string) controllerDirs {
+	return cgroupControllerDirsAt("/proc/self/cgroup", "/sys/fs/cgroup", controller)
+}
+
+func cgroupControllerDirsAt(source, mount, controller string) controllerDirs {
+	data, _ := os.ReadFile(source)
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.SplitN(line, ":", 3)
+		if len(f) != 3 || !strings.HasPrefix(f[2], "/") {
+			continue
 		}
-		if ce == nil {
-			if b, err := os.ReadFile(filepath.Join(dir, "memory.max")); err == nil && strings.TrimSpace(string(b)) == "max" {
-				return cur, hostMemoryTotal(), true
+		// The kernel supplies trusted namespace paths, but do not turn malformed
+		// parent components into an apparently valid path via filepath.Join.
+		for _, part := range strings.Split(f[2], "/") {
+			if part == ".." {
+				return controllerDirs{}
 			}
 		}
-		cur, ce = readUint(filepath.Join(dir, "memory.usage_in_bytes"))
-		max, me = readUint(filepath.Join(dir, "memory.limit_in_bytes"))
-		if ce == nil && me == nil && max < ^uint64(0)/2 {
-			return cur, max, true
+		var d controllerDirs
+		if f[0] == "0" && f[1] == "" {
+			d = controllerDirs{root: mount, leaf: filepath.Join(mount, filepath.Clean(f[2])), v2: true}
+		} else if strings.Contains(","+f[1]+",", ","+controller+",") {
+			root := filepath.Join(mount, controller)
+			d = controllerDirs{root: root, leaf: filepath.Join(root, filepath.Clean(f[2]))}
+		} else {
+			continue
+		}
+		rel, err := filepath.Rel(d.root, d.leaf)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return controllerDirs{}
+		}
+		return d
+	}
+	return controllerDirs{}
+}
+
+func cgroupMemoryUsage(d controllerDirs) (uint64, bool) {
+	if d.leaf == "" {
+		return 0, false
+	}
+	name := "memory.usage_in_bytes"
+	if d.v2 {
+		name = "memory.current"
+	}
+	n, err := readUint(filepath.Join(d.leaf, name))
+	return n, err == nil
+}
+
+// The effective bound is the smallest finite limit from leaf to mount root.
+func cgroupLimit(d controllerDirs, v2Name, v1Name string) uint64 {
+	if d.leaf == "" {
+		return 0
+	}
+	name := v1Name
+	if d.v2 {
+		name = v2Name
+	}
+	var limit uint64
+	for dir := d.leaf; ; dir = filepath.Dir(dir) {
+		n, err := readUint(filepath.Join(dir, name))
+		// v1 represents unlimited memory with a large page-aligned sentinel.
+		if err == nil && n > 0 && (d.v2 || name != "memory.limit_in_bytes" || n < 1<<62) && (limit == 0 || n < limit) {
+			limit = n
+		}
+		if dir == d.root || dir == filepath.Dir(dir) {
+			return limit
 		}
 	}
-	return 0, 0, false
 }
 
 func hostMemoryTotal() uint64 {

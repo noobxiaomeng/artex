@@ -1066,6 +1066,57 @@ func TestVulnIntelCheckpointSurvivesCancellation(t *testing.T) {
 	}
 }
 
+// TestVulnIntelFullLoadOffGridCheckpointRestartsFromFirst：全量续跑时断点的窗口起点不在这一轮的窗口网格里、
+// 又早于最后一窗的终点（这里取「现在前一小时」：跨轮之间网格往后挪了，旧起点落到了网格的缝里）——
+// 不能拿 slices.IndexFunc 的 -1 当窗口下标去索引 windows[-1]（越界 panic 在无 recover 的后台 goroutine 里
+// 就是整进程退出，而且 panic 之前 save 已经把断点写回库、重启还会再撞），应当从第一个窗口重取。
+func TestVulnIntelFullLoadOffGridCheckpointRestartsFromFirst(t *testing.T) {
+	m := viSyncTestDB(t)
+	fake := &fakeVulnFeeds{t: t, pageSize: 2000}
+	fake.cves = []fakeCVE{{id: "CVE-2001-0001", published: viUTC(2001, 3, 1, 0), modified: viUTC(2001, 3, 2, 0)}}
+	// 全量阶段、断点在网格外（现在前一小时），索引与进度也是上一轮留下的非零值。
+	mustSetNVDState(t, m.pg, vulnintelNVDProgress{
+		Mode: "full", WindowStart: viNow.Add(-time.Hour), Index: 7, WindowsDone: 42,
+	}, time.Time{})
+
+	if err := viRun(t, viTestSyncer(t, m.pg, fake, viNow)); err != nil {
+		t.Fatalf("网格外的断点应当从头重取、而不是崩掉：%v", err)
+	}
+	reqs := fake.seen()
+	if len(reqs) == 0 {
+		t.Fatal("应当重新取全量")
+	}
+	if !reqs[0].start.Equal(vulnintelFullStart) || reqs[0].index != 0 {
+		t.Fatalf("网格外的断点应当从第一个窗口、startIndex=0 重取：%+v", reqs[0])
+	}
+	if counts, err := m.pg.CVECounts(t.Context()); err != nil || counts.Total != 1 {
+		t.Fatalf("全量跑完那一条应当在库里：%+v %v", counts, err)
+	}
+	if st := viState(t, m.pg, "nvd"); st.Phase != "incremental" {
+		t.Fatalf("跑完应当进增量：%+v", st)
+	}
+
+	// 进度也要一起清零：断点落在网格外、且第一个窗口就失败时，落库的 WindowsDone 必须是这一轮重新
+	// 数过的值（0），不能沿用崩溃前的大值（界面会一直显示「全量加载 42 / N」直到第一窗取完）。
+	mustSetNVDState(t, m.pg, vulnintelNVDProgress{
+		Mode: "full", WindowStart: viNow.Add(-time.Hour), Index: 7, WindowsDone: 42,
+	}, time.Time{})
+	fake2 := &fakeVulnFeeds{t: t, pageSize: 1}
+	// 两条都落在第一个窗口（1999-01-01 – 1999-05-01）里：第二页一直 500，第一窗取不完。
+	fake2.cves = []fakeCVE{
+		{id: "CVE-1999-0001", published: viUTC(1999, 1, 10, 0), modified: viUTC(1999, 1, 11, 0)},
+		{id: "CVE-1999-0002", published: viUTC(1999, 2, 10, 0), modified: viUTC(1999, 1, 11, 0)},
+	}
+	fake2.failAt = func(r nvdSeenRequest) bool { return r.index == 1 }
+	if err := viRun(t, viTestSyncer(t, m.pg, fake2, viNow)); err == nil {
+		t.Fatal("第一窗第二页一直 500，这一轮应当报错")
+	}
+	p := viProgress(t, viState(t, m.pg, "nvd").Cursor)
+	if p.WindowsDone != 0 || p.Index != 1 {
+		t.Fatalf("网格外的断点从头重取时 WindowsDone 应当清零（不能沿用 42）：%+v", p)
+	}
+}
+
 // mustSetNVDState 直接写一行 NVD 的状态（用例的起点）；cursor 是断点，success 是上一次成功时刻（零值 = 没成功过）。
 func mustSetNVDState(t *testing.T, pg *db.DB, cursor any, success time.Time) {
 	t.Helper()

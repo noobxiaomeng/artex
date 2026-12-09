@@ -29,6 +29,7 @@ import {
   vulnIntelSyncIntervalText,
   vulnIntelTimeText,
 } from "@/lib/vulnintel-meta";
+import { UIText } from "@/i18n/ui-text";
 
 export function VulnIntelCard() {
   // 这三个可能为空的值下面要判空再用：先接成变量再解构，别让 lint 把判空误报成多余的。
@@ -109,7 +110,7 @@ export function VulnIntelCard() {
     try {
       const next = await api.saveVulnIntelSettings({ nvd_api_key: "" });
       setSaved(next);
-      setForm(vulnIntelSettingsForm(next));
+      setForm((f) => (f ? { ...f, nvd_api_key: "" } : vulnIntelSettingsForm(next)));
       toast.success("已清掉 NVD 的 API key");
     } catch (e) {
       setSaveError(`清掉失败：${(e as Error).message}`);
@@ -126,11 +127,12 @@ export function VulnIntelCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <RadarIcon className="size-4" />
-          漏洞情报
+
+          <UIText message="supplement.vulnIntel" />
         </CardTitle>
         <CardDescription id="vulnintel-description">
-          离线漏洞库（NVD 的 CVE、CISA 在野利用目录、EPSS）定时同步；Agent 用 search_cve 查，测绘到的产品会自动反查，
-          新同步进来的高危 / 在野利用 CVE 会提醒相关任务。库里的内容是外部数据，只当素材。
+
+          <UIText message="supplement.vulnIntelDescription" />
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -147,9 +149,10 @@ export function VulnIntelCard() {
           <FieldGroup>
             <Field orientation="horizontal">
               <FieldContent>
-                <FieldLabel htmlFor="vulnintel-enabled">启用漏洞情报</FieldLabel>
+                <FieldLabel htmlFor="vulnintel-enabled"><UIText message="supplement.enableVulnIntel" /></FieldLabel>
                 <FieldDescription>
-                  关掉就停止同步，在跑的那一轮也会取消；库里的数据留着，search_cve 仍能查。
+
+                  <UIText message="supplement.disableVulnIntelHint" />
                 </FieldDescription>
               </FieldContent>
               <Switch
@@ -161,7 +164,7 @@ export function VulnIntelCard() {
               />
             </Field>
             <Field data-disabled={!form.enabled || busy}>
-              <FieldLabel htmlFor="vulnintel-interval">同步间隔</FieldLabel>
+              <FieldLabel htmlFor="vulnintel-interval"><UIText message="supplement.syncInterval" /></FieldLabel>
               <Select
                 value={String(form.sync_interval_minutes)}
                 onValueChange={(value) => update({ sync_interval_minutes: Number(value) })}
@@ -180,10 +183,10 @@ export function VulnIntelCard() {
                   )}
                 </SelectContent>
               </Select>
-              <FieldDescription>没有 NVD 的 key 时每页要等 6.5 秒，间隔再短也快不了。</FieldDescription>
+              <FieldDescription><UIText message="supplement.syncIntervalNoKeyHint" /></FieldDescription>
             </Field>
             <Field data-disabled={busy}>
-              <FieldLabel htmlFor="vulnintel-key">NVD API key（可选）</FieldLabel>
+              <FieldLabel htmlFor="vulnintel-key"><UIText message="supplement.nvdApiKeyOptional" /></FieldLabel>
               <div className="flex items-center gap-2">
                 <Input
                   id="vulnintel-key"
@@ -197,17 +200,18 @@ export function VulnIntelCard() {
                 />
                 {saved.nvd_api_key_set && (
                   <Button type="button" variant="ghost" size="sm" onClick={() => void clearKey()} disabled={busy}>
-                    清掉
+
+                    <UIText message="supplement.clearKey" />
                   </Button>
                 )}
               </div>
               <FieldDescription>
-                在 nvd.nist.gov 免费申请；有 key 每页 0.6 秒，首次全量加载从四十分钟缩到几分钟。key
-                只写不读，保存后不再显示。
+
+                <UIText message="supplement.nvdApiKeyHint" />
               </FieldDescription>
             </Field>
             <Field data-disabled={!form.enabled || busy}>
-              <FieldLabel htmlFor="vulnintel-proxy">取数代理（可选）</FieldLabel>
+              <FieldLabel htmlFor="vulnintel-proxy"><UIText message="supplement.fetchProxyOptional" /></FieldLabel>
               <Input
                 id="vulnintel-proxy"
                 autoComplete="off"
@@ -216,14 +220,14 @@ export function VulnIntelCard() {
                 disabled={!form.enabled || busy}
                 onChange={(e) => update({ proxy: e.target.value })}
               />
-              <FieldDescription>只用于从 NVD / CISA / EPSS 取数，不影响任务、网络搜索或 LLM 的代理。</FieldDescription>
+              <FieldDescription><UIText message="supplement.fetchProxyHint" /></FieldDescription>
             </Field>
             <Field orientation="horizontal">
               <FieldContent>
-                <FieldLabel htmlFor="vulnintel-hints">提醒相关任务</FieldLabel>
+                <FieldLabel htmlFor="vulnintel-hints"><UIText message="supplement.alertRelatedTasks" /></FieldLabel>
                 <FieldDescription>
-                  同步进来在野利用的、或 CVSS 不低于阈值的 CVE 时，资产上有对得上产品的任务会在下一轮规划里收到提醒；
-                  一条 CVE 一个任务只提醒一次。
+
+                  <UIText message="supplement.alertRelatedTasksHint" />
                 </FieldDescription>
               </FieldContent>
               <Switch
@@ -234,7 +238,7 @@ export function VulnIntelCard() {
               />
             </Field>
             <Field data-disabled={!form.hints_enabled || busy}>
-              <FieldLabel htmlFor="vulnintel-hint-cvss">提醒的 CVSS 阈值</FieldLabel>
+              <FieldLabel htmlFor="vulnintel-hint-cvss"><UIText message="supplement.alertCvssThreshold" /></FieldLabel>
               <Select
                 value={vulnIntelHintCvssText(form.hint_min_cvss)}
                 onValueChange={(value) => update({ hint_min_cvss: Number(value) })}
@@ -251,7 +255,7 @@ export function VulnIntelCard() {
                   ))}
                 </SelectContent>
               </Select>
-              <FieldDescription>在野利用的不看分，总会提醒；选「不限」连没有分的也提醒。</FieldDescription>
+              <FieldDescription><UIText message="supplement.alertCvssThresholdHint" /></FieldDescription>
             </Field>
           </FieldGroup>
         )}
@@ -261,18 +265,19 @@ export function VulnIntelCard() {
           </p>
         )}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground text-xs">
-          {status && <span>库里 {status.counts.total.toLocaleString("zh-CN")} 条 CVE</span>}
-          {nvd?.last_success_at && <span>NVD 上次同步 {vulnIntelTimeText(nvd.last_success_at)}</span>}
-          {status?.running && <span>正在同步…</span>}
+          {status && <span><UIText message="supplement.libraryCountPrefix" /> {status.counts.total.toLocaleString("zh-CN")}  <UIText message="supplement.libraryCountSuffix" /></span>}
+          {nvd?.last_success_at && <span><UIText message="supplement.nvdLastSynced" /> {vulnIntelTimeText(nvd.last_success_at)}</span>}
+          {status?.running && <span><UIText message="supplement.syncing" /></span>}
           <Link href="/function/vulnintel" className="ml-auto underline-offset-4 hover:underline">
-            打开漏洞情报页
+
+            <UIText message="supplement.openVulnIntelPage" />
           </Link>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" onClick={() => void save()} disabled={!ready || !dirty || busy}>
             {saving ? "保存中…" : "保存"}
           </Button>
-          {dirty && <span className="text-muted-foreground text-xs">修改尚未保存</span>}
+          {dirty && <span className="text-muted-foreground text-xs"><UIText message="supplement.changesNotSaved" /></span>}
         </div>
       </CardContent>
     </Card>

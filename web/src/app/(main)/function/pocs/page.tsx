@@ -31,16 +31,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { VulnIntelKEVBadge } from "@/components/vulnintel/vulnintel-badges";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import {
   POC_CATEGORIES,
-  POC_CATEGORY_LABEL,
   POC_FILTER_ALL,
   POC_FILTER_NONE,
   type PocFilterForm,
+  pocCategoryDisplay,
   pocFilterOptions,
-  pocSearchIndexText,
-  pocSeverity,
+  pocSeverityDisplay,
 } from "@/lib/poc-meta";
 import type { Poc } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -57,9 +57,9 @@ const STAT_GROUP: Record<FilterSelect, "by_severity" | "by_vuln_type" | "by_sour
   source: "by_source",
 };
 
-function fmtTime(iso: string): string {
+function fmtTime(iso: string, ui: UITranslate): string {
   const at = new Date(iso);
-  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString("zh-CN", { hour12: false });
+  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString(ui("screen.91610255157661"), { hour12: false });
 }
 
 /** 筛选项下拉：选中的值要是已经不在统计里了（比如那一类条目被删光），也照样列出来，不让下拉显示成空白。 */
@@ -126,6 +126,7 @@ function PocRow({
   onDelete: (poc: Poc) => void;
   onToggle: (poc: Poc, enabled: boolean) => void;
 }) {
+  const { ui } = useUITranslation();
   // 名称列最宽 20rem：再宽的话，名称下面带着长身份键时整张表在 1440 宽的窗口里会横向溢出，「操作」列被裁掉一截。
   return (
     <TableRow className="cursor-pointer" onClick={() => onOpen(poc)}>
@@ -159,26 +160,26 @@ function PocRow({
       </TableCell>
       <TableCell className="max-w-[8rem] truncate text-xs">{poc.source || "—"}</TableCell>
       <TableCell className="whitespace-nowrap text-muted-foreground text-xs tabular-nums">
-        {fmtTime(poc.updated_at)}
+        {fmtTime(poc.updated_at, ui)}
       </TableCell>
       <TableCell onClick={(event) => event.stopPropagation()}>
         <Switch
           checked={poc.enabled}
           disabled={busy}
-          aria-label={poc.enabled ? `停用「${poc.name}」` : `启用「${poc.name}」`}
+          aria-label={ui(poc.enabled ? "poc.disableEntry" : "poc.enableEntry", { name: poc.name })}
           onCheckedChange={(value) => onToggle(poc, value)}
         />
       </TableCell>
       <TableCell className="pr-4" onClick={(event) => event.stopPropagation()}>
         <div className="flex items-center justify-end gap-0.5">
-          <Button size="icon-sm" variant="ghost" aria-label="编辑" title="编辑" onClick={() => onEdit(poc)}>
+          <Button size="icon-sm" variant="ghost" aria-label={ui("poc.edit")} title={ui("poc.edit")} onClick={() => onEdit(poc)}>
             <PencilIcon />
           </Button>
           <Button
             size="icon-sm"
             variant="ghost"
-            aria-label="删除"
-            title="删除"
+            aria-label={ui("poc.delete")}
+            title={ui("poc.delete")}
             className="text-muted-foreground hover:text-destructive"
             onClick={() => onDelete(poc)}
           >
@@ -217,19 +218,20 @@ function PocListBody({
   emptyText: string;
   onRetry: () => void;
 }) {
+  const { ui } = useUITranslation();
   if (loading && pocs.length === 0 && !error) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-muted-foreground text-sm">
-        <Loader2Icon className="size-4 animate-spin" /> 加载中…
+        <Loader2Icon className="size-4 animate-spin" /> {ui("common.loading")}
       </div>
     );
   }
   if (error) {
     return (
       <div className="m-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-destructive text-sm">
-        读取 PoC 列表失败：{error}
+        {ui("poc.loadFailed", { message: error })}
         <Button size="sm" variant="outline" onClick={onRetry}>
-          重试
+          {ui("common.retry")}
         </Button>
       </div>
     );
@@ -246,15 +248,15 @@ function PocListBody({
       <Table className={cn(loading && "opacity-60")}>
         <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
-            <TableHead className="pl-4">名称</TableHead>
+            <TableHead className="pl-4">{ui("poc.name")}</TableHead>
             <TableHead>CVE</TableHead>
-            <TableHead>产品 / 类型</TableHead>
-            <TableHead>严重度</TableHead>
-            <TableHead>类别</TableHead>
-            <TableHead>来源</TableHead>
-            <TableHead>更新时间</TableHead>
-            <TableHead>启用</TableHead>
-            <TableHead className="pr-4 text-right">操作</TableHead>
+            <TableHead>{ui("poc.productType")}</TableHead>
+            <TableHead>{ui("poc.severity")}</TableHead>
+            <TableHead>{ui("poc.category")}</TableHead>
+            <TableHead>{ui("poc.source")}</TableHead>
+            <TableHead>{ui("poc.updatedAt")}</TableHead>
+            <TableHead>{ui("poc.enabled")}</TableHead>
+            <TableHead className="pr-4 text-right">{ui("poc.actions")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -281,6 +283,7 @@ function PocListBody({
  * initialQuery 是 ?q= 里的检索词（漏洞情报的详情抽屉链过来时带 CVE 编号）：进页面就按它筛，检索框里也填上。
  */
 function PocsInner({ initialQuery }: { initialQuery: string }) {
+  const { ui, i18n } = useUITranslation();
   const list = usePocList({ q: initialQuery });
   const { filters, stats, pocs, total, loading, error } = list;
   const [selected, setSelected] = React.useState<Poc | null>(null);
@@ -295,10 +298,10 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
     setBusyId(poc.id);
     try {
       await api.patchPoc(poc.id, { enabled });
-      toast.success(enabled ? `已启用「${poc.name}」` : `已停用「${poc.name}」`);
+      toast.success(ui(enabled ? "poc.enabledToast" : "poc.disabledToast", { name: poc.name }));
       list.reload();
     } catch (err) {
-      toast.error(`保存失败：${(err as Error).message}`);
+      toast.error(ui("poc.saveFailed", { message: (err as Error).message }));
     } finally {
       setBusyId(null);
     }
@@ -309,11 +312,11 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
     setDeleting(true);
     try {
       await api.deletePoc(pendingDelete.id);
-      toast.success(`已删除「${pendingDelete.name}」`);
+      toast.success(ui("poc.deletedToast", { name: pendingDelete.name }));
       setPendingDelete(null);
       list.reload();
     } catch (err) {
-      toast.error(`删除失败：${(err as Error).message}`);
+      toast.error(ui("poc.deleteFailed", { message: (err as Error).message }));
     } finally {
       setDeleting(false);
     }
@@ -321,7 +324,7 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
 
   // 从统计里取选项的三个下拉：选项是统计里的键（空值的键显示成「未标注」），选中的值不在了也照样列着。
   const fromStats = (key: FilterSelect) =>
-    optionsWithCurrent(pocFilterOptions(stats ? stats[STAT_GROUP[key]] : null, "未标注"), filters[key]);
+    optionsWithCurrent(pocFilterOptions(stats ? stats[STAT_GROUP[key]] : null, ui("poc.unlabeled")), filters[key]);
   const severityOptions = fromStats("severity");
   const vulnTypeOptions = fromStats("vulnType");
   const sourceOptions = fromStats("source");
@@ -332,39 +335,36 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="flex items-center gap-2 font-semibold text-xl tracking-tight">
-            PoC 库{stats ? <Badge variant="secondary">{stats.total}</Badge> : null}
+            {ui("poc.title")}{stats ? <Badge variant="secondary">{stats.total}</Badge> : null}
           </h1>
-          <p className="text-muted-foreground text-sm">
-            按产品、CVE、漏洞类型、路径片段检索本地库里的 PoC。导入的条目默认启用；同一份素材重复导入是更新，
-            停用与已验证不会被改回去。Agent 的检索工具（search_poc）只取启用中的条目；信息收集、验证与未分类各档位的
-            Agent 都能检索到，「利用」只有红队档能检索到。Agent 在对话里存进来的条目（来源 conversation、须人工审批）
-            一律未验证；从已确认的漏洞组沉淀的条目（来源 finding）以统一报告为正文、已验证。
-          </p>
+          <p className="text-muted-foreground text-sm">{ui("poc.description")}</p>
           {stats ? (
             <p className="mt-1 text-muted-foreground text-xs">
-              检索索引：{pocSearchIndexText(stats.search_index)}
-              {stats.search_index === "trigram" ? "" : "（三元组索引没装上：检索结果相同，条目多的时候会慢）"}
+              {ui("poc.searchIndex", {
+                index: ui(stats.search_index === "trigram" ? "poc.indexTrigram" : "poc.indexScan"),
+              })}
+              {stats.search_index === "trigram" ? "" : ui("poc.indexFallback")}
             </p>
           ) : null}
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
             <FolderInputIcon data-icon="inline-start" />
-            导入
+            {ui("poc.import")}
           </Button>
           <Button size="sm" onClick={() => setFormTarget("new")}>
             <PlusIcon data-icon="inline-start" />
-            新增 PoC
+            {ui("poc.new")}
           </Button>
         </div>
       </div>
 
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         {[
-          { label: "总条目", value: stats?.total },
-          { label: "已启用", value: stats?.enabled },
-          { label: "已验证", value: stats?.verified },
-          { label: "含 CVE", value: stats?.with_cve },
+          { label: ui("poc.total"), value: stats?.total },
+          { label: ui("poc.enabled"), value: stats?.enabled },
+          { label: ui("poc.verified"), value: stats?.verified },
+          { label: ui("poc.withCVE"), value: stats?.with_cve },
         ].map((item) => (
           <Card key={item.label} className="py-0">
             <CardContent className="px-3.5 py-3">
@@ -381,18 +381,18 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           <Input
             value={filters.q}
             onChange={(event) => list.setFilter("q", event.target.value)}
-            placeholder="关键词：产品 / CVE / 漏洞类型 / 路径片段…"
+            placeholder={ui("poc.searchPlaceholder")}
             className="h-8 pl-8"
-            aria-label="检索 PoC"
+            aria-label={ui("poc.searchLabel")}
           />
         </div>
         <FilterSelectBox
           value={filters.severity}
           onChange={(value) => list.setFilter("severity", value)}
           options={severityOptions}
-          allLabel="全部严重度"
-          emptyLabel="未标注"
-          labelOf={(value) => pocSeverity(value).label}
+          allLabel={ui("poc.allSeverities")}
+          emptyLabel={ui("poc.unlabeled")}
+          labelOf={(value) => pocSeverityDisplay(value, ui).label}
           showCounts={stats !== null}
           width="w-36"
         />
@@ -400,18 +400,18 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           value={filters.category}
           onValueChange={(value) => list.setFilter("category", value as PocFilterForm["category"])}
         >
-          <SelectTrigger size="sm" className="w-32" aria-label="类别">
+          <SelectTrigger size="sm" className="w-32" aria-label={ui("poc.category")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={POC_FILTER_ALL}>全部类别</SelectItem>
+            <SelectItem value={POC_FILTER_ALL}>{ui("poc.allCategories")}</SelectItem>
             <SelectItem value={POC_FILTER_NONE}>
-              {POC_CATEGORY_LABEL[""]}
+              {pocCategoryDisplay("", ui)}
               {stats ? ` ${categoryCount("")}` : ""}
             </SelectItem>
             {POC_CATEGORIES.map((item) => (
               <SelectItem key={item} value={item}>
-                {POC_CATEGORY_LABEL[item]}
+                {pocCategoryDisplay(item, ui)}
                 {stats ? ` ${categoryCount(item)}` : ""}
               </SelectItem>
             ))}
@@ -421,8 +421,8 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           value={filters.vulnType}
           onChange={(value) => list.setFilter("vulnType", value)}
           options={vulnTypeOptions}
-          allLabel="全部类型"
-          emptyLabel="未标注"
+          allLabel={ui("poc.allTypes")}
+          emptyLabel={ui("poc.unlabeled")}
           labelOf={(value) => value}
           showCounts={stats !== null}
           width="w-40"
@@ -431,8 +431,8 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           value={filters.source}
           onChange={(value) => list.setFilter("source", value)}
           options={sourceOptions}
-          allLabel="全部来源"
-          emptyLabel="未标注"
+          allLabel={ui("poc.allSources")}
+          emptyLabel={ui("poc.unlabeled")}
           labelOf={(value) => value}
           showCounts={stats !== null}
           width="w-36"
@@ -441,19 +441,19 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           value={filters.enabled}
           onValueChange={(value) => list.setFilter("enabled", value as PocFilterForm["enabled"])}
         >
-          <SelectTrigger size="sm" className="w-28" aria-label="状态">
+          <SelectTrigger size="sm" className="w-28" aria-label={ui("poc.status")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={POC_FILTER_ALL}>全部状态</SelectItem>
-            <SelectItem value="on">仅启用</SelectItem>
-            <SelectItem value="off">仅停用</SelectItem>
+            <SelectItem value={POC_FILTER_ALL}>{ui("poc.allStatuses")}</SelectItem>
+            <SelectItem value="on">{ui("poc.onlyEnabled")}</SelectItem>
+            <SelectItem value="off">{ui("poc.onlyDisabled")}</SelectItem>
           </SelectContent>
         </Select>
         {list.activeFilters > 0 ? (
           <Button size="sm" variant="ghost" onClick={list.clearFilters}>
             <XIcon data-icon="inline-start" />
-            清空筛选
+            {ui("poc.clearFilters")}
           </Button>
         ) : null}
       </div>
@@ -463,11 +463,7 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
           loading={loading}
           error={error}
           pocs={pocs}
-          emptyText={
-            total === 0 && list.activeFilters === 0
-              ? "库里还没有 PoC。点「导入」批量导入 nuclei 模板 / PoC 仓库，或点「新增 PoC」手工录入。"
-              : "没有符合条件的 PoC。换个关键词，或点「清空筛选」。"
-          }
+          emptyText={ui(total === 0 && list.activeFilters === 0 ? "poc.emptyLibrary" : "poc.emptyFiltered")}
           onRetry={list.reload}
           busy={busyId !== null}
           onOpen={setSelected}
@@ -514,13 +510,11 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
       <AlertDialog open={pendingDelete !== null} onOpenChange={(open) => !open && setPendingDelete(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除 PoC「{pendingDelete?.name}」？</AlertDialogTitle>
-            <AlertDialogDescription>
-              条目会从库里移除。之后重新导入同一份素材会按新插入处理，原来的停用与已验证标记不会回来。
-            </AlertDialogDescription>
+            <AlertDialogTitle>{ui("poc.deleteTitle", { name: pendingDelete?.name })}</AlertDialogTitle>
+            <AlertDialogDescription>{ui("poc.deleteDescription")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>{ui("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleting}
               onClick={(event) => {
@@ -528,7 +522,7 @@ function PocsInner({ initialQuery }: { initialQuery: string }) {
                 void confirmDelete();
               }}
             >
-              {deleting ? "删除中…" : "删除"}
+              {ui(deleting ? "poc.deleting" : "poc.delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

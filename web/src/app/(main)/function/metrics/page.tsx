@@ -18,28 +18,29 @@ import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } f
 import { Progress } from "@/components/ui/progress";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { FindingMetricRow, FindingMetrics } from "@/lib/types";
 
 // ── 图表配置：intake 三态固定配色（与发现页徽章语义一致）──────────────────────
 
-const intakeChartConfig = {
-  eligible: { label: "可收录", color: "hsl(160 60% 45%)" },
-  rejected: { label: "不收录", color: "hsl(0 72% 55%)" },
-  needs_review: { label: "待复核", color: "hsl(38 92% 55%)" },
-} satisfies ChartConfig;
+const intakeChartConfig = (ui: UITranslate) => ({
+  eligible: { label: ui("metrics.eligible"), color: "hsl(160 60% 45%)" },
+  rejected: { label: ui("metrics.rejected"), color: "hsl(0 72% 55%)" },
+  needs_review: { label: ui("metrics.needsReview"), color: "hsl(38 92% 55%)" },
+}) satisfies ChartConfig;
 
-const FUNNEL_LABELS: Record<string, string> = {
-  eligible: "可收录",
-  rejected: "不收录",
-  needs_review: "待复核",
-  unevaluated: "未裁决",
-};
+const funnelLabels = (ui: UITranslate): Record<string, string> => ({
+  eligible: ui("metrics.eligible"),
+  rejected: ui("metrics.rejected"),
+  needs_review: ui("metrics.needsReview"),
+  unevaluated: ui("metrics.unevaluated"),
+});
 
-const PERIODS = [
-  { v: "0", label: "全部" },
-  { v: "7", label: "7 天" },
-  { v: "30", label: "30 天" },
+const periods = (ui: UITranslate) => [
+  { v: "0", label: ui("metrics.all") },
+  { v: "7", label: ui("metrics.days", { count: 7 }) },
+  { v: "30", label: ui("metrics.days", { count: 30 }) },
 ] as const;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -77,13 +78,15 @@ function IntakeSliceChart({
   title,
   rows,
   emptyHint,
+  ui,
 }: {
   title: string;
   rows: FindingMetricRow[] | undefined;
   emptyHint: string;
+  ui: UITranslate;
 }) {
   const data = (rows ?? []).map((r) => ({
-    dim: r.dim === "" ? "未知" : r.dim,
+    dim: r.dim === "" ? ui("metrics.unknown") : r.dim,
     eligible: r.eligible ?? 0,
     rejected: r.rejected ?? 0,
     needs_review: r.needs_review ?? 0,
@@ -96,7 +99,7 @@ function IntakeSliceChart({
           {emptyHint}
         </div>
       ) : (
-        <ChartContainer config={intakeChartConfig} className="h-[180px] w-full">
+        <ChartContainer config={intakeChartConfig(ui)} className="h-[180px] w-full">
           <BarChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={32}>
             <CartesianGrid vertical={false} />
             <XAxis dataKey="dim" tickLine={false} axisLine={false} tick={{ fontSize: 10 }} tickMargin={6} />
@@ -118,12 +121,14 @@ function Dim2Table({
   headB,
   rows,
   emptyHint,
+  ui,
 }: {
   title: string;
   headA: string;
   headB: string;
   rows: FindingMetricRow[] | undefined;
   emptyHint: string;
+  ui: UITranslate;
 }) {
   return (
     <Card className="gap-2 p-4">
@@ -137,7 +142,7 @@ function Dim2Table({
               <TableRow>
                 <TableHead className="h-8 text-[11px]">{headA}</TableHead>
                 <TableHead className="h-8 text-[11px]">{headB}</TableHead>
-                <TableHead className="h-8 text-right text-[11px]">次数</TableHead>
+                <TableHead className="h-8 text-right text-[11px]">{ui("metrics.count")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -163,6 +168,7 @@ function Dim2Table({
 // ── 页面 ─────────────────────────────────────────────────────────────────────
 
 export default function FindingMetricsPage() {
+  const { ui } = useUITranslation();
   const [metrics, setMetrics] = React.useState<FindingMetrics | null>(null);
   const [days, setDays] = React.useState("0");
   const [loading, setLoading] = React.useState(true);
@@ -192,12 +198,12 @@ export default function FindingMetricsPage() {
   const unevaluated = funnelCount(metrics, "unevaluated");
 
   const kpis = [
-    { label: "发现总数", value: total, hint: metrics ? (days === "0" ? "全部时间" : `近 ${days} 天`) : "" },
-    { label: "可收录", value: eligible, hint: `${pct(eligible, total)}%` },
-    { label: "不收录", value: rejected, hint: `${pct(rejected, total)}%` },
-    { label: "待复核", value: needsReview, hint: needsReview > 0 ? "人工积压" : "清空" },
-    { label: "未裁决", value: unevaluated, hint: unevaluated > 0 ? "等待扫尾/触发" : "无积压" },
-    { label: "接受率", labelOnly: true, value: null, hint: "eligible / (eligible + rejected)" },
+    { label: ui("metrics.total"), value: total, hint: metrics ? (days === "0" ? ui("metrics.allTime") : ui("metrics.recentDays", { count: days })) : "" },
+    { label: ui("metrics.eligible"), value: eligible, hint: `${pct(eligible, total)}%` },
+    { label: ui("metrics.rejected"), value: rejected, hint: `${pct(rejected, total)}%` },
+    { label: ui("metrics.needsReview"), value: needsReview, hint: needsReview > 0 ? ui("metrics.manualBacklog") : ui("metrics.clear") },
+    { label: ui("metrics.unevaluated"), value: unevaluated, hint: unevaluated > 0 ? ui("metrics.waiting") : ui("metrics.noBacklog") },
+    { label: ui("metrics.acceptanceRate"), labelOnly: true, value: null, hint: "eligible / (eligible + rejected)" },
   ];
 
   const funnel = [
@@ -212,10 +218,8 @@ export default function FindingMetricsPage() {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">发现度量</h1>
-          <p className="text-xs text-muted-foreground">
-            SRC 收录漏斗 · 切片与平台真值 · 数据源 /api/metrics/findings
-          </p>
+          <h1 className="text-lg font-semibold tracking-tight">{ui("metrics.title")}</h1>
+          <p className="text-xs text-muted-foreground">{ui("metrics.description")}</p>
         </div>
         <div className="flex items-center gap-2">
           <ToggleGroup
@@ -226,23 +230,23 @@ export default function FindingMetricsPage() {
             }}
             variant="outline"
           >
-            {PERIODS.map(({ v, label }) => (
-              <ToggleGroupItem key={v} value={v} aria-label={`时间窗 ${label}`}>
+            {periods(ui).map(({ v, label }) => (
+              <ToggleGroupItem key={v} value={v} aria-label={ui("metrics.timeWindow", { period: label })}>
                 {label}
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
           <Button variant="outline" size="sm" onClick={() => load(days)} disabled={loading}>
-            {loading ? "刷新中…" : "刷新"}
+            {loading ? ui("metrics.refreshing") : ui("metrics.refresh")}
           </Button>
         </div>
       </div>
 
       {error ? (
         <Card className="p-4 text-sm text-destructive">
-          度量数据加载失败：{error}
+          {ui("metrics.loadFailed")}{error}
           <Button variant="outline" size="sm" className="ml-3" onClick={() => load(days)}>
-            重试
+            {ui("metrics.retry")}
           </Button>
         </Card>
       ) : null}
@@ -266,11 +270,11 @@ export default function FindingMetricsPage() {
 
       {/* ── 收录漏斗 ── */}
       <Card className="gap-3 p-4">
-        <div className="text-xs font-semibold">收录裁决漏斗（intake_status 分布）</div>
+        <div className="text-xs font-semibold">{ui("metrics.funnel")}</div>
         <CardContent className="flex flex-col gap-2.5 p-0">
           {funnel.map((f) => (
             <div key={f.dim} className="flex items-center gap-3">
-              <div className="w-16 shrink-0 text-xs text-muted-foreground">{FUNNEL_LABELS[f.dim]}</div>
+              <div className="w-16 shrink-0 text-xs text-muted-foreground">{funnelLabels(ui)[f.dim]}</div>
               <Progress value={pct(f.count, total)} className="h-2.5" />
               <div className="w-14 shrink-0 text-right font-mono text-xs tabular-nums">{f.count}</div>
               <div className="w-10 shrink-0 text-right text-[10px] text-muted-foreground">{pct(f.count, total)}%</div>
@@ -281,36 +285,40 @@ export default function FindingMetricsPage() {
 
       {/* ── 维度切片（vulnclass / severity / model / task_mode）── */}
       <div className="grid gap-3 lg:grid-cols-2">
-        <IntakeSliceChart title="按漏洞类别（Top 20）" rows={metrics?.by_vulnclass} emptyHint="暂无漏洞类别数据" />
-        <IntakeSliceChart title="按严重度" rows={metrics?.by_severity} emptyHint="暂无严重度数据" />
+        <IntakeSliceChart ui={ui} title={ui("metrics.byVulnClass")} rows={metrics?.by_vulnclass} emptyHint={ui("metrics.noVulnClass")} />
+        <IntakeSliceChart ui={ui} title={ui("metrics.bySeverity")} rows={metrics?.by_severity} emptyHint={ui("metrics.noSeverity")} />
         <IntakeSliceChart
-          title="按产出模型（llm_profile，新发现起有值）"
+          ui={ui}
+          title={ui("metrics.byModel")}
           rows={metrics?.by_model}
-          emptyHint="暂无模型维度数据（provenance 三列回填后的新发现才有）"
+          emptyHint={ui("metrics.noModel")}
         />
         <IntakeSliceChart
-          title="按任务 mode（standard / src；档位出现之前的旧字段）"
+          ui={ui}
+          title={ui("metrics.byTaskMode")}
           rows={metrics?.by_task_mode}
-          emptyHint="暂无任务 mode 维度数据（provenance 三列回填后的新发现才有）"
+          emptyHint={ui("metrics.noTaskMode")}
         />
       </div>
 
       {/* ── 闸门遥测 / 平台真值 / 单任务 ── */}
       <div className="grid gap-3 lg:grid-cols-3">
-        <Dim2Table title="报告闸门 Top" headA="闸门" headB="动作" rows={metrics?.gate_top} emptyHint="暂无闸门遥测" />
+        <Dim2Table ui={ui} title={ui("metrics.gateTop")} headA={ui("metrics.gate")} headB={ui("metrics.action")} rows={metrics?.gate_top} emptyHint={ui("metrics.noGate")} />
         <Dim2Table
-          title="SRC 平台提交真值"
-          headA="平台"
-          headB="结果"
+          ui={ui}
+          title={ui("metrics.submissions")}
+          headA={ui("metrics.platform")}
+          headB={ui("metrics.result")}
           rows={metrics?.submission_stats}
-          emptyHint="暂无提交记录（人工录入 finding_submissions）"
+          emptyHint={ui("metrics.noSubmissions")}
         />
         <Dim2Table
-          title="单任务产出 Top"
-          headA="任务 ID"
+          ui={ui}
+          title={ui("metrics.perTask")}
+          headA={ui("metrics.taskId")}
           headB="—"
           rows={metrics?.per_task}
-          emptyHint="暂无任务维度数据"
+          emptyHint={ui("metrics.noTaskData")}
         />
       </div>
     </div>

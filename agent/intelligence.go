@@ -3,7 +3,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -21,6 +23,28 @@ var CredentialRecorded func()
 var IntelligenceQuery func(ctx context.Context, f db.IntelligenceFilter) (*db.IntelligencePage, error)
 
 func intelligenceEnabled() bool { return IntelligenceEnabled != nil && IntelligenceEnabled() }
+
+// IntelligenceBusinessError 是「可以原样告诉模型」的业务失败（开关关闭、缺任务上下文、
+// 参数不合法）：它的文案是写给人看的口径，不含库的实现细节。库/驱动的失败一律不进它。
+type IntelligenceBusinessError struct{ Msg string }
+
+func (e IntelligenceBusinessError) Error() string { return e.Msg }
+
+// intelligenceStoreErrorText 把库/驱动的失败翻成给模型看的固定文案：原始错误里有表名、
+// 约束名、SQLSTATE 与连接身份，会随对话进 transcript 与 activity.detail 落库（与
+// agent/impact.go 的收束同口径：原始错误只进日志）。可识别的业务错误
+// （db.ErrIntelligenceInvalid / ErrIntelligenceNotFound / IntelligenceBusinessError）
+// 原样回显，模型才知道该改什么。
+func intelligenceStoreErrorText(action string, err error) string {
+	var business IntelligenceBusinessError
+	if errors.Is(err, db.ErrIntelligenceInvalid) || errors.Is(err, db.ErrIntelligenceNotFound) ||
+		errors.As(err, &business) {
+		return err.Error()
+	}
+	log.Printf("[intelligence] %s失败: %v", action, err)
+	return "情报" + action + "失败，请稍后重试"
+}
+
 func intelligenceSchema() map[string]any {
 	return obj(map[string]any{
 		"kind":       map[string]any{"type": "string", "enum": []string{"credential", "lead", "sensitive_data"}},
@@ -34,14 +58,14 @@ func intelligenceSchema() map[string]any {
 }
 func (t *ToolSet) saveIntelligence(ctx context.Context, nodeID int64, in db.IntelligenceInput) (int64, error) {
 	if !intelligenceEnabled() || IntelligenceRecord == nil {
-		return 0, fmt.Errorf("任务情报自动记录已关闭")
+		return 0, IntelligenceBusinessError{Msg: "任务情报自动记录已关闭"}
 	}
 	taskID := t.taskID
 	if taskID <= 0 {
 		taskID = RunInfoFrom(ctx).TaskID
 	}
 	if taskID <= 0 {
-		return 0, fmt.Errorf("任务情报需要当前任务上下文")
+		return 0, IntelligenceBusinessError{Msg: "任务情报需要当前任务上下文"}
 	}
 	if nodeID <= 0 {
 		nodeID = t.ownerNode
@@ -63,7 +87,7 @@ func (t *ToolSet) recordIntelligence() actool.CoreTool {
 		}
 		id, err := t.saveIntelligence(ctx, 0, in)
 		if err != nil {
-			return actool.Errorf(err.Error()), nil
+			return actool.Errorf(intelligenceStoreErrorText("写入", err)), nil
 		}
 		return actool.Text(fmt.Sprintf("intelligence recorded: %d", id)), nil
 	})
@@ -107,7 +131,7 @@ func (t *ToolSet) getCredential() actool.CoreTool {
 			Limit:  f.Limit,
 		})
 		if err != nil {
-			return actool.Errorf(err.Error()), nil
+			return actool.Errorf(intelligenceStoreErrorText("查询", err)), nil
 		}
 		out := make([]map[string]any, 0, len(page.Items))
 		for _, item := range page.Items {

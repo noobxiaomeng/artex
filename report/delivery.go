@@ -157,10 +157,13 @@ func DeriveDeliveryFinding(in DeliveryInput) DeliveryFinding {
 }
 
 // DeliveryTitle 是「<目标> 存在<漏洞名>」；名字里已有目标、或没有目标时直接用名字。
+// 目标是资产原始 URL，可能带着查询串令牌或 basic-auth 的 user:pass@：拼进标题之前先脱敏，
+// 与「导出默认脱敏」同一个口径。
 func DeliveryTitle(override, target, name, vulnClass string) string {
 	if strings.TrimSpace(override) != "" {
 		return strings.TrimSpace(override)
 	}
+	target, _ = redact.URLTokens(strings.TrimSpace(target))
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = strings.TrimSpace(vulnClass)
@@ -169,6 +172,13 @@ func DeliveryTitle(override, target, name, vulnClass string) string {
 		return name
 	}
 	return target + " 存在" + name
+}
+
+// SafeTitle 是渲染时的兜底：修复前生成并冻结在库里的快照，标题里的地址是原样拼进去的，
+// 渲染再脱一次；没有可脱的内容时原样返回。
+func SafeTitle(title string) string {
+	out, _ := redact.URLTokens(title)
+	return out
 }
 
 // HazardLine 是「漏洞危害」那一段的第一行：等级文字加上 CVSS 4.0 技术评分。
@@ -196,18 +206,20 @@ type DeliveryDocInput struct {
 
 // DeliveryDoc 是一份交付报告的冻结内容：入库的就是它，预览、Markdown、Word 都从它渲染。
 type DeliveryDoc struct {
-	Title                 string            `json:"title"`
-	Client                string            `json:"client,omitempty"`
-	TaskDescription, Goal string            `json:"-"`
-	GeneratedAt           time.Time         `json:"generated_at"`
-	IncludeDetailed       bool              `json:"include_detailed"`
-	IncludeOverview       bool              `json:"include_overview"`
-	Findings              []DeliveryFinding `json:"findings"`
-	Stats                 map[string]int    `json:"stats"`
-	Incomplete            int               `json:"incomplete"`
+	Title           string            `json:"title"`
+	Client          string            `json:"client,omitempty"`
+	TaskDescription string            `json:"task_description,omitempty"` // 概览的「任务描述」；共用 json:"-" 时整条链路是死的
+	Goal            string            `json:"goal,omitempty"`
+	GeneratedAt     time.Time         `json:"generated_at"`
+	IncludeDetailed bool              `json:"include_detailed"`
+	IncludeOverview bool              `json:"include_overview"`
+	Findings        []DeliveryFinding `json:"findings"`
+	Stats           map[string]int    `json:"stats"`
+	Incomplete      int               `json:"incomplete"`
 }
 
-var deliverySeverityRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
+// 等级序与导出共用 severityRank（report.go）：待评估(unassessed)与空等级排在四档之后，
+// 表外取值兜底排最后，不能因为 map 未命中取 0 而与 critical 同权。
 
 // ErrNotDeliverable 有漏洞进不了交付报告：不可交付，或不就绪且没允许带不完整的。
 var ErrNotDeliverable = errors.New("有漏洞还不能进交付报告")
@@ -228,7 +240,8 @@ type NotDeliverableError struct{ Problems []DeliveryProblem }
 func (e *NotDeliverableError) Error() string {
 	lines := make([]string, len(e.Problems))
 	for i, p := range e.Problems {
-		lines[i] = fmt.Sprintf("#%d（%s）%s", p.FindingID, p.Title, p.Reason)
+		// 与渲染同一个兜底：清单可能是调用方自己拼的，标题里带着原样地址。
+		lines[i] = fmt.Sprintf("#%d（%s）%s", p.FindingID, SafeTitle(p.Title), p.Reason)
 	}
 	return ErrNotDeliverable.Error() + "\n" + strings.Join(lines, "\n")
 }
@@ -238,8 +251,9 @@ func (e *NotDeliverableError) Unwrap() error { return ErrNotDeliverable }
 // sortDeliveryFindings 按等级从高到低、同等级按漏洞编号排。
 func sortDeliveryFindings(findings []DeliveryFinding) {
 	sort.SliceStable(findings, func(i, j int) bool {
-		if deliverySeverityRank[findings[i].Severity] != deliverySeverityRank[findings[j].Severity] {
-			return deliverySeverityRank[findings[i].Severity] < deliverySeverityRank[findings[j].Severity]
+		ri, rj := severityRank(findings[i].Severity), severityRank(findings[j].Severity)
+		if ri != rj {
+			return ri < rj
 		}
 		return findings[i].FindingID < findings[j].FindingID
 	})
@@ -252,9 +266,9 @@ func CheckDelivery(findings []DeliveryFinding, allowIncomplete bool) []DeliveryP
 	for _, f := range findings {
 		switch {
 		case !f.Eligible:
-			problems = append(problems, DeliveryProblem{FindingID: f.FindingID, Title: f.Title, Reason: "不可交付：" + f.IneligibleReason, Missing: f.Missing, Eligible: false, Ready: f.Ready})
+			problems = append(problems, DeliveryProblem{FindingID: f.FindingID, Title: SafeTitle(f.Title), Reason: "不可交付：" + f.IneligibleReason, Missing: f.Missing, Eligible: false, Ready: f.Ready})
 		case !f.Ready && !allowIncomplete:
-			problems = append(problems, DeliveryProblem{FindingID: f.FindingID, Title: f.Title, Reason: "还缺：" + strings.Join(f.Missing, "、"), Missing: f.Missing, Eligible: true, Ready: false})
+			problems = append(problems, DeliveryProblem{FindingID: f.FindingID, Title: SafeTitle(f.Title), Reason: "还缺：" + strings.Join(f.Missing, "、"), Missing: f.Missing, Eligible: true, Ready: false})
 		}
 	}
 	return problems
@@ -269,7 +283,7 @@ func BuildDeliveryDoc(in DeliveryDocInput) (DeliveryDoc, error) {
 	doc := DeliveryDoc{
 		Title: in.Title, Client: in.Client, TaskDescription: in.TaskDescription, Goal: in.Goal, GeneratedAt: generatedAt,
 		IncludeDetailed: in.IncludeDetailed, IncludeOverview: in.IncludeOverview,
-		Stats: map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0},
+		Stats: map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "unassessed": 0},
 	}
 	if problems := CheckDelivery(in.Findings, in.AllowIncomplete); len(problems) > 0 {
 		return DeliveryDoc{}, &NotDeliverableError{Problems: problems}
@@ -285,7 +299,12 @@ func BuildDeliveryDoc(in DeliveryDocInput) (DeliveryDoc, error) {
 			f.Detailed = ""
 		}
 		f.Number = len(doc.Findings) + 1
-		doc.Stats[f.Severity]++
+		// 统计键归一:空等级归到 unassessed,四档 + 待评估之和才等于漏洞总数。
+		sev := f.Severity
+		if sev == "" {
+			sev = "unassessed"
+		}
+		doc.Stats[sev]++
 		doc.Findings = append(doc.Findings, f)
 	}
 	return doc, nil
@@ -301,17 +320,21 @@ func DeliveryMarkdown(doc DeliveryDoc) string {
 	fmt.Fprintf(&b, "**生成时间**：%s\n\n", doc.GeneratedAt.Format("2006-01-02 15:04"))
 	if n := len(doc.Findings); n > 0 {
 		fmt.Fprintf(&b, "**漏洞统计**：共 %d 个，严重 %d、高危 %d、中危 %d、低危 %d", n, doc.Stats["critical"], doc.Stats["high"], doc.Stats["medium"], doc.Stats["low"])
+		if doc.Stats["unassessed"] > 0 {
+			fmt.Fprintf(&b, "、待评估 %d", doc.Stats["unassessed"])
+		}
 		if doc.Incomplete > 0 {
 			fmt.Fprintf(&b, "；其中 %d 个内容不全，已标「待补录」", doc.Incomplete)
 		}
 		b.WriteString("\n\n")
 	}
 	for _, f := range doc.Findings {
-		fmt.Fprintf(&b, "## %d. %s\n\n", f.Number, f.Title)
+		title := SafeTitle(f.Title)
+		fmt.Fprintf(&b, "## %d. %s\n\n", f.Number, title)
 		if f.Incomplete {
 			fmt.Fprintf(&b, "> 内容不全，待补录：%s\n\n", strings.Join(f.Missing, "、"))
 		}
-		fmt.Fprintf(&b, "**漏洞标题：** %s\n\n", f.Title)
+		fmt.Fprintf(&b, "**漏洞标题：** %s\n\n", title)
 		fmt.Fprintf(&b, "**漏洞危害：** %s\n\n%s\n\n", f.HazardLine(), sectionText(f.Hazard))
 		fmt.Fprintf(&b, "**漏洞描述：**\n\n%s\n\n", sectionText(f.Description))
 		b.WriteString("**漏洞复现：**\n\n")

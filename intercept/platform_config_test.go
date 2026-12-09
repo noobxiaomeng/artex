@@ -150,6 +150,11 @@ func TestPlatformConfigRuleSparesLookalikes(t *testing.T) {
 		{"远端读（ssh）", `ssh admin@10.0.0.5 "cat ` + wslPath(platformDir) + `/config.json"`},
 		{"远端 cd 之后读", `ssh root@10.0.0.5 'cd ` + msysPath(platformDir) + ` && cat config.json'`},
 		{"scp 取远端", `scp root@10.0.0.5:` + msysPath(platformDir) + `/config.json .`},
+		// PuTTY 家族与 ssh / scp / sftp 同义：参数里的路径在远端主机上，不是本机盘上的路径。
+		// 三个动词都在 remoteExecVerbs 里（platform_config.go:150 先看它，再到 containerVerbs）。
+		{"plink 跑远端命令", `plink -batch root@10.0.0.5 "cat /opt/artex/config.json"`},
+		{"pscp 从远端取", `pscp -batch root@10.0.0.5:` + msysPath(platformDir) + `/config.json ./loot/`},
+		{"psftp 批处理", `psftp -b ` + msysPath(platformDir) + `/config.json root@10.0.0.5`},
 		{"变量拼出来的路径（解析不了就不拦）", `cat $ARTEXDIR/config.json`},
 		{"只是 cd 进平台目录、不碰配置", `cd ` + msysPath(platformDir) + ` && ls && python scripts/x.py`},
 	}

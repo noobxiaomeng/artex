@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { normalizeBurpRequest, normalizeBurpResponse } from "@/lib/burp-format";
 import type { Finding, FindingReproduction, ReproductionStep } from "@/lib/types";
 import { copyText } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 /**
  * 结构化复现（后端 finding_reproductions 表里的那一份）：入口点 / 前置条件 / 每步说明 + 请求 + 响应 + 证明点，
@@ -112,13 +113,13 @@ export function ReproSteps({
         {entryPoint &&
           (/^https?:\/\//i.test(entryPoint) ? (
             <>
-              <p>访问</p>
+              <p><UIText message="supplement.visit" /></p>
               <p className="break-all">{entryPoint}</p>
             </>
           ) : (
-            <p className="break-all">入口点：{entryPoint}</p>
+            <p className="break-all"><UIText message="supplement.entryPointLabel" />{entryPoint}</p>
           ))}
-        {prerequisites.length > 0 && <p>前置条件：{prerequisites.join("；")}</p>}
+        {prerequisites.length > 0 && <p><UIText message="supplement.prerequisitesLabel" />{prerequisites.join("；")}</p>}
         {steps.map((step, index) => (
           <ReproStepCard
             // biome-ignore lint/suspicious/noArrayIndexKey: 步骤没有稳定的编号，顺序就是它的身份
@@ -149,13 +150,13 @@ export function ReproSteps({
         <div className="rounded-md border bg-muted/30 px-3 py-2.5 text-sm">
           {entryPoint && (
             <p className="break-words">
-              <span className="text-muted-foreground">入口点：</span>
+              <span className="text-muted-foreground"><UIText message="supplement.entryPointLabel" /></span>
               <code className="rounded bg-background px-1.5 py-0.5 font-mono text-xs break-all">{entryPoint}</code>
             </p>
           )}
           {prerequisites.length > 0 && (
             <div className="mt-1.5">
-              <span className="text-sm text-muted-foreground">前置条件：</span>
+              <span className="text-sm text-muted-foreground"><UIText message="supplement.prerequisitesLabel" /></span>
               <ul className="ml-5 mt-0.5 list-disc text-sm leading-relaxed">
                 {prerequisites.map((item) => (
                   <li key={item}>{item}</li>
@@ -218,14 +219,15 @@ function ReproStepCard({
     return (
       <div className="mt-3 space-y-1">
         <p>
-          步骤 {index + 1}
+
+          <UIText message="screen.4ec7d4554df93e" /> {index + 1}
           {step.expected ? `：${step.expected}` : ""}
         </p>
-        {step.proves && <p className="text-slate-500">证明：{step.proves}</p>}
+        {step.proves && <p className="text-slate-500"><UIText message="supplement.proofLabel" />{step.proves}</p>}
         {refNote && <p className="text-slate-500">（{refNote}）</p>}
         {request.trim() && (
           <>
-            <p>请求：</p>
+            <p><UIText message="supplement.requestLabel" /></p>
             <pre className="m-0 overflow-x-auto whitespace-pre-wrap rounded bg-slate-100 p-2 font-mono text-xs leading-relaxed break-words">
               {request}
             </pre>
@@ -233,7 +235,7 @@ function ReproStepCard({
         )}
         {response.trim() && (
           <>
-            <p>响应：</p>
+            <p><UIText message="supplement.responseLabel" /></p>
             <pre className="m-0 overflow-x-auto whitespace-pre-wrap rounded bg-slate-100 p-2 font-mono text-xs leading-relaxed break-words">
               {response}
             </pre>
@@ -247,7 +249,8 @@ function ReproStepCard({
     <div className="rounded-lg border">
       <div className="flex flex-wrap items-start gap-2 border-b px-3 py-2">
         <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-semibold text-primary text-xs tabular-nums">
-          步骤 {index + 1}
+
+          <UIText message="screen.4ec7d4554df93e" /> {index + 1}
         </span>
         {step.replay && (
           <Link
@@ -255,7 +258,8 @@ function ReproStepCard({
             className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
             title={`在重放器里查看这条留档：${step.replay.method} ${step.replay.url}`}
           >
-            重放 #{step.replay.id}
+
+            <UIText message="supplement.replayHash" />{step.replay.id}
             <span className="font-sans font-normal">
               {step.replay.method} · {step.replay.status}
             </span>
@@ -266,7 +270,8 @@ function ReproStepCard({
           {step.proves && (
             <p className="mt-0.5 flex items-start gap-1 text-[11px] leading-relaxed text-muted-foreground">
               <CheckIcon className="mt-0.5 size-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
-              证明：{step.proves}
+
+              <UIText message="supplement.proofLabel" />{step.proves}
             </p>
           )}
         </div>
@@ -275,7 +280,8 @@ function ReproStepCard({
             {onPreview && (
               <Button type="button" size="sm" variant="outline" className="h-7" onClick={onPreview}>
                 <Link2Icon data-icon="inline-start" />
-                原始报文
+
+                <UIText message="supplement.rawPacket" />
               </Button>
             )}
             {onCopy && (
@@ -298,7 +304,8 @@ function ReproStepCard({
           <div>
             <div className="mb-1 flex items-center gap-1.5 font-medium text-[11px] text-muted-foreground">
               <TerminalIcon className="size-3" />
-              请求
+
+              <UIText message="screen.393e1241552b18" />
             </div>
             <HttpCodeBlock raw={normalizeBurpRequest(request, fallbackHost)} />
           </div>
@@ -309,12 +316,13 @@ function ReproStepCard({
         )}
         {response.trim() ? (
           <div>
-            <div className="mb-1 font-medium text-[11px] text-muted-foreground">响应</div>
+            <div className="mb-1 font-medium text-[11px] text-muted-foreground"><UIText message="screen.3b1f210d39e388" /></div>
             <HttpCodeBlock raw={normalizeBurpResponse(response)} />
           </div>
         ) : (
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            （未内联响应）
+
+            <UIText message="supplement.responseNotInlined" />
             {onPreview && (
               <button
                 type="button"
@@ -322,7 +330,8 @@ function ReproStepCard({
                 onClick={onPreview}
               >
                 <ExternalLinkIcon className="size-3" />
-                查看绑定的真实流量包
+
+                <UIText message="supplement.viewLinkedTraffic" />
               </button>
             )}
           </div>

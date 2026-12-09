@@ -306,6 +306,24 @@ RETURNING id`, domain, icpVal, companyID, taskIDs).Scan(&id)
 // bad entry never costs the rest of the batch.
 var ErrAssetIPInvalid = errors.New("invalid asset ip")
 
+// normalizeAssetIP canonicalizes an address to the form net.IP.String() emits
+// (IPv6 gets its compressed lowercase form, IPv4-mapped IPv6 collapses to the
+// v4 text). uq_av2_ip dedups the ip column by text, so without this the same
+// address written two legal ways ("2001:DB8:0:0:0:0:0:1" vs "2001:db8::1")
+// becomes two ip assets, splitting open_ports/bound_domains and any text-equality
+// lookup. An empty value stays empty; an unparseable value is returned untouched
+// so validation reports the original text.
+func normalizeAssetIP(value string) string {
+	if value == "" {
+		return ""
+	}
+	ip := net.ParseIP(value)
+	if ip == nil {
+		return value
+	}
+	return ip.String()
+}
+
 // ValidateAssetIP keeps hostnames out of assets.ip. Network attribution casts
 // that column to inet (see try_inet in schema.sql), so a hostname stored here is
 // silently invisible to every IP/CIDR scope rule — the asset simply never gets
@@ -342,6 +360,7 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
+	req.IP = normalizeAssetIP(req.IP)
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
 			return scoped.UpsertIP(req)
@@ -406,6 +425,7 @@ func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) er
 	if ipStr == "" || port == 0 {
 		return nil
 	}
+	ipStr = normalizeAssetIP(ipStr)
 	entry, _ := json.Marshal(map[string]any{"port": port, "service": serviceName})
 	_, err := s.db.Exec(`
 UPDATE assets SET
@@ -427,6 +447,7 @@ func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
 	if ipStr == "" || domain == "" {
 		return nil
 	}
+	ipStr = normalizeAssetIP(ipStr)
 	_, err := s.db.Exec(`
 UPDATE assets SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(bound_domains || ARRAY[$1::text]))),
@@ -488,6 +509,7 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 				if candidate == "" || net.ParseIP(candidate) == nil {
 					continue
 				}
+				candidate = normalizeAssetIP(candidate)
 				if ipStr == "" {
 					ipStr = candidate
 				}
@@ -687,6 +709,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
+	req.IP = normalizeAssetIP(req.IP)
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
 			return scoped.UpsertHTTPService(req)
@@ -824,6 +847,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
+	req.IP = normalizeAssetIP(req.IP)
 	if req.Port == 0 {
 		return 0, fmt.Errorf("port is required")
 	}
@@ -970,6 +994,7 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
+	req.IP = normalizeAssetIP(req.IP)
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
 			return scoped.UpsertEndpoint(req)
@@ -1407,10 +1432,14 @@ func (s *AssetStore) DeleteByHost(host string) (map[string]int64, error) {
 	if h == "" {
 		return nil, fmt.Errorf("host is required")
 	}
+	// ip 列按文本等值匹配，写侧已过 normalizeAssetIP，所以传非规范写法的 IPv6 文本要用规范
+	// 形式匹配（$2，对域名是无操作）。但写侧规范化之前落库的存量行存的就是非规范文本，
+	// 保留按传入文本等值（$1）这条旧路径，否则「按 host 清理」对存量行会静默变成删 0 行。
+	ip := normalizeAssetIP(h)
 	rows, err := s.db.Query(`
 DELETE FROM assets
-WHERE domain = $1 OR root_domain = $1 OR ip = $1
-RETURNING type`, h)
+WHERE domain = $1 OR root_domain = $1 OR ip = $1 OR ip = $2
+RETURNING type`, h, ip)
 	if err != nil {
 		return nil, err
 	}

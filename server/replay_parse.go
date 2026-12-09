@@ -47,7 +47,6 @@ var (
 	curlHeaderRe  = regexp.MustCompile(`(?:^|\s)-{1,2}(?:header|H)\s+\$?(?:"([^"]*)"|'([^']*)')`)
 	curlAllDataRe = regexp.MustCompile(`(?:^|\s)-{1,2}(?:data(?:-raw|-binary|-urlencode)?|d)\s+(?:\$?(?:"([\s\S]*?)"|'([\s\S]*?)')|([^\s'"$]+))`)
 	curlMethodRe  = regexp.MustCompile(`(?:^|\s)(?:-X|--request)\s+([A-Za-z]+)`)
-	curlURLRe     = regexp.MustCompile(`(?:^|\s)(?:"(https?://[^"]+)"|'(https?://[^']+)'|(https?://[^\s'"]+))`)
 	requestLineRe = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+\S+(\s+HTTP/[\d.]+)?\s*$`)
 	curlWordRe    = regexp.MustCompile(`(^|[\s$])(sudo\s+)?curl(\.exe)?\s`)
 	curlFlagsRe   = regexp.MustCompile(`(?m)(^|\s)(-X|--request|-H|--header|-d|--data[a-z-]*)\s`)
@@ -216,10 +215,7 @@ func parseCurl(text, scheme string) (ReplayParsed, error) {
 		method = strings.ToUpper(m[1])
 	}
 
-	rawURL := ""
-	if m := curlURLRe.FindStringSubmatch(text); len(m) > 1 {
-		rawURL = firstReplayGroup(m[1:])
-	}
+	rawURL := curlRequestURL(curlTokens(text))
 	if rawURL == "" {
 		return ReplayParsed{}, fmt.Errorf("未找到 URL（curl 命令需包含完整 http(s):// 地址）")
 	}
@@ -252,6 +248,190 @@ func parseCurl(text, scheme string) (ReplayParsed, error) {
 		Headers: headers, HeaderNames: names, Body: body,
 		ContentType: replayHeaderValue(headers, "content-type"),
 	}, nil
+}
+
+// curlTokens 把 curl 命令行切成 shell 词（去引号、去 `$'…'` 的 `$`、去续行）。
+//
+// 取请求 URL 必须先做这一步而不是用正则抹「标志+取值」：curl 允许短选项贴值
+// （-H'…'、-H"…"、-d'{…}'、-H=…）、长选项用等号（--header=…），还允许带取值的
+// 开关比 -H/-d 多得多（-e/--referer、-x/--proxy、-b、-A、-o、-T、--url、--resolve…）。
+// 只按「-H 后必须空白」的形态抹段，上述写法仍会把头部/正文/代理里的地址取成请求
+// URL——重发时带 Cookie/Authorization 的请求就被发到那个主机去（审计 go-server-7-k1）。
+func curlTokens(text string) []string {
+	var out []string
+	var cur strings.Builder
+	started := false
+	flush := func() {
+		if started {
+			out = append(out, cur.String())
+			cur.Reset()
+			started = false
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			flush()
+		case '\\':
+			// 续行与转义：反斜杠吃掉一个换行（续行），否则原样保留下一个字符。
+			if i+1 < len(text) {
+				i++
+				if text[i] != '\n' && text[i] != '\r' {
+					cur.WriteByte(text[i])
+					started = true
+				}
+			}
+		case '\'':
+			started = true
+			i++
+			for ; i < len(text) && text[i] != '\''; i++ {
+				cur.WriteByte(text[i])
+			}
+		case '"':
+			started = true
+			i++
+			for ; i < len(text) && text[i] != '"'; i++ {
+				if text[i] == '\\' && i+1 < len(text) {
+					i++
+				}
+				cur.WriteByte(text[i])
+			}
+		case '$':
+			// bash 的 ANSI-C 引号 $'…'：$ 与引号之间没有内容，丢掉这个 $。
+			if i+1 < len(text) && text[i+1] == '\'' {
+				started = true
+			} else {
+				cur.WriteByte(c)
+				started = true
+			}
+		default:
+			cur.WriteByte(c)
+			started = true
+		}
+	}
+	flush()
+	return out
+}
+
+// curlValueFlags 是 curl 里「吃掉下一个词作为取值」的开关（短/长两种写法）。
+// 取值本身可能是完整地址（-e/--referer、-x/--proxy、-b、-A、-o、-T、--url、
+// --resolve、--connect-to…），所以取请求 URL 时必须整对跳过。
+var curlValueFlags = map[string]bool{
+	"-A": true, "--user-agent": true,
+	"-b": true, "--cookie": true,
+	"-c": true, "--cookie-jar": true,
+	"-d": true, "--data": true, "--data-raw": true, "--data-binary": true, "--data-urlencode": true, "--data-ascii": true,
+	"-D": true, "--dump-header": true,
+	"-e": true, "--referer": true,
+	"-F": true, "--form": true, "--form-string": true,
+	"-H": true, "--header": true,
+	"-K": true, "--config": true,
+	"-m": true, "--max-time": true,
+	"-o": true, "--output": true,
+	"-T": true, "--upload-file": true,
+	"-u": true, "--user": true,
+	"-w": true, "--write-out": true,
+	"-x": true, "--proxy": true,
+	"-X": true, "--request": true,
+	"--url": true, "--resolve": true, "--connect-to": true,
+	"--connect-timeout": true, "--cacert": true, "--capath": true, "--cert": true, "--key": true,
+	"--proxy-user": true, "--retry": true, "--limit-rate": true,
+	"--interface": true, "--dns-servers": true, "--unix-socket": true, "--abstract-unix-socket": true,
+	// 其余「吃掉下一个词」的开关：取值本身也可能是完整地址，漏掉就会把地址取成
+	// 请求目标（第 3 轮复审）。
+	"--doh-url": true, "--trace": true, "--trace-ascii": true, "--request-target": true,
+	"--ipfs-gateway": true, "--netrc-file": true, "--libcurl": true, "--max-redirs": true,
+	"--preproxy": true, "--proxy1.0": true, "--socks4": true, "--socks5": true,
+	"--socks4a": true, "--socks5-hostname": true, "--noproxy": true, "--cert-type": true,
+	"--key-type": true, "--ciphers": true, "--tls-max": true, "--output-dir": true,
+	"--retry-delay": true, "--retry-max-time": true, "--header-file": true,
+}
+
+// curlIsURL 判断一个词是否是要连的 http(s) 地址。
+func curlIsURL(tok string) bool {
+	low := strings.ToLower(tok)
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+// curlRequestURL 从 curl 命令的词序列里取请求目标：跳过所有「开关 + 取值」，取第一个
+// 不是取值的 http(s) 地址；没有就返回空串。
+func curlRequestURL(tokens []string) string {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if curlIsFlagPrefix(tok) {
+			flag, inline, hasInline := splitCurlFlag(tok)
+			if flag == "--url" {
+				// --url 的取值就是请求目标（它自己不是「别的开关的取值」）。
+				if hasInline {
+					if curlIsURL(inline) {
+						return inline
+					}
+				} else if i+1 < len(tokens) && curlIsURL(tokens[i+1]) {
+					return tokens[i+1]
+				}
+			}
+			if curlValueFlags[flag] && !hasInline {
+				i++ // 取值是下一个词：整对跳过
+			}
+			continue
+		}
+		if curlIsURL(tok) {
+			return tok
+		}
+	}
+	return ""
+}
+
+// curlIsFlagPrefix 判断一个词是否以 curl 开关开头。
+func curlIsFlagPrefix(tok string) bool {
+	return len(tok) > 1 && tok[0] == '-'
+}
+
+// splitCurlFlag 拆开一个开关词，返回规范化的开关名、贴附的取值、以及是否有贴附取值。
+//
+// 形态：-H '…'（词就是 -H）｜-H'…'（取值已由词法切分并进来）｜-H=…｜--header=…
+//
+// 合并短选项（-sXPOST、-sSXPATCH、-kL）按 curl 的语义拆：从左往右扫，第一个
+// 「带取值」的字母吃掉其后全部作为取值（-sXPOST = -s + -X POST）；没有带取值的
+// 字母时，这些字母都是无取值开关，取最后一个（-sS / -kL）。
+// 第 3 轮复审：旧实现只检查第 2 个字母、否则取最后一个字母，于是 -sXPOST 被读成
+// -T（upload-file，带取值），把后面的真实 URL 当 -T 的取值吃掉。
+func splitCurlFlag(tok string) (flag, value string, hasValue bool) {
+	if strings.HasPrefix(tok, "--") {
+		if idx := strings.IndexByte(tok, '='); idx >= 0 {
+			return tok[:idx], tok[idx+1:], true
+		}
+		return tok, "", false
+	}
+	// 短选项：-H=… / -H… ；-sS 这种合并开关按 curl 的规则拆。
+	if len(tok) > 2 {
+		if tok[2] == '=' {
+			return tok[:2], tok[3:], true
+		}
+		for i := 1; i < len(tok); i++ {
+			if isCurlShortValueFlag(tok[i]) {
+				// flag 必须是命中的那个字母（-sx → -x、-sXPOST → -X），不是 tok[:2]：
+				// 带取值的字母不在第一位、取值又是下一个词时，用 tok[:2] 会把 -s / -k
+				// 这类无取值开关当 flag，curlRequestURL 判不出它吃下一个词，于是把代理
+				// / Referer 取值当成请求目标（第 4 轮复审）。
+				flag := "-" + string(tok[i])
+				if rest := tok[i+1:]; rest != "" {
+					return flag, rest, true
+				}
+				return flag, "", false
+			}
+		}
+		// 合并的无取值开关（-sS、-kL）：取最后一个字符判断。
+		last := tok[len(tok)-1]
+		return "-" + string(last), "", false
+	}
+	return tok, "", false
+}
+
+// isCurlShortValueFlag 报告一个短选项字母是否是「带取值」的开关。
+func isCurlShortValueFlag(c byte) bool {
+	return curlValueFlags["-"+string(c)]
 }
 
 // addReplayHeader 记一个头：同名只留一条，Cookie 用「; 」连、其余用「, 」连（与前端

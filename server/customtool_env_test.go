@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // TestExecPythonStartsFromShellBaseEnv：script 类自定义工具由服务端直接起 python，不经 SDK 的 Bash；
@@ -39,5 +41,31 @@ print("extra=" + os.environ.get("ARTX_SCRIPT_PROBE_EXTRA", "<absent>"))
 	}
 	if strings.Contains(out, "leak-me") || strings.Contains(out, "plain-me") {
 		t.Fatalf("script tool saw the platform environment:\n%s", out)
+	}
+}
+
+func TestCommandToolUsesShellChildEnv(t *testing.T) {
+	t.Setenv("ARTX_COMMAND_PROBE_TOKEN", "must-not-enter-tool-environment")
+	old := commandToolBash
+	t.Cleanup(func() { commandToolBash = old })
+	called := false
+	commandToolBash = func(_ context.Context, _ json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+		called = true
+		if tc == nil || tc.BaseEnv == nil {
+			t.Fatal("命令型自定义工具的 BaseEnv 为空，会继承平台全量环境")
+		}
+		joined := strings.Join(tc.BaseEnv, "\n")
+		if strings.Contains(joined, "ARTX_COMMAND_PROBE_TOKEN") || strings.Contains(joined, "must-not-enter-tool-environment") {
+			t.Fatal("平台密钥形状变量进入命令型工具环境")
+		}
+		if !strings.Contains(joined, "PATH=") && !strings.Contains(joined, "Path=") {
+			t.Fatal("白名单环境不应丢掉 PATH")
+		}
+		return actool.Result{}, nil
+	}
+	s := &Server{}
+	_, err := s.runCommandTool(t.Context(), json.RawMessage(`{"command":"printf test"}`), nil, &actool.ToolContext{})
+	if err != nil || !called {
+		t.Fatalf("命令型工具没有走真实 Bash 接缝：called=%v err=%v", called, err)
 	}
 }

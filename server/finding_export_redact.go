@@ -50,11 +50,16 @@ func redactEvidence(text string) string {
 
 // redactFindingsForExport 就地脱敏一批漏洞的导出副本。响应正文不在这里——它可能是泄露类漏洞
 // 的证据，要原样带出；证据包里的请求正文另见 finding_traffic_export.go。
+//
+// Name / VulnClass 也脱：导出的标题（md/src/csv 的标题、json 的 name、md-zip 的条目名、
+// src 的「漏洞地址」）都取自 Name，标题里带 ?token=… 会原样带出系统。
 func redactFindingsForExport(fs []*db.DBFinding) {
 	for _, f := range fs {
 		if f == nil {
 			continue
 		}
+		f.Name, _ = redact.Markdown(f.Name)
+		f.VulnClass, _ = redact.URLTokens(f.VulnClass)
 		f.Summary, _ = redact.Markdown(f.Summary)
 		f.IntakeReason, _ = redact.URLTokens(f.IntakeReason)
 		f.Evidence = redactEvidence(f.Evidence)
@@ -69,7 +74,7 @@ func redactFindingsForExport(fs []*db.DBFinding) {
 	}
 }
 
-// redactReportNodes 给任务报告用的漏洞节点副本：摘要与 PoC 里的凭据已脱敏。库里的节点不动。
+// redactReportNodes 给任务报告用的漏洞节点副本：摘要、名称与 PoC 里的凭据已脱敏。库里的节点不动。
 func redactReportNodes(nodes []*db.Node) []*db.Node {
 	out := make([]*db.Node, len(nodes))
 	for i, n := range nodes {
@@ -90,6 +95,17 @@ func redactNodePayload(raw []byte) ([]byte, bool) {
 		return nil, false
 	}
 	changed := false
+	// name / vulnclass：任务报告的标题行取自这两个字段，标题里带 ?token=… 会原样带出。
+	if name, ok := payload["name"].(string); ok {
+		if next, _ := redact.Markdown(name); next != name {
+			payload["name"], changed = next, true
+		}
+	}
+	if vulnclass, ok := payload["vulnclass"].(string); ok {
+		if next, _ := redact.URLTokens(vulnclass); next != vulnclass {
+			payload["vulnclass"], changed = next, true
+		}
+	}
 	if summary, ok := payload["summary"].(string); ok {
 		if next, _ := redact.URLTokens(summary); next != summary {
 			payload["summary"], changed = next, true

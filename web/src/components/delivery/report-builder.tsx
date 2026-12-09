@@ -31,8 +31,16 @@ import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
 import type { DeliveryFinding, DeliveryProblem, Finding, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 const SEVERITY_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+const DELIVERY_CHECK_BATCH = 200;
+
+function chunkIDs<T>(ids: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+  return out;
+}
 
 // 接口给不全时当空列表（演示模式的兜底会回空对象）。
 function listOf<T>(value: T[] | null | undefined): T[] {
@@ -72,6 +80,7 @@ export function ReportBuilder({
   const [includeOverview, setIncludeOverview] = React.useState(true);
   const [generating, setGenerating] = React.useState(false);
   const [problems, setProblems] = React.useState<DeliveryProblem[]>([]);
+  const [loadError, setLoadError] = React.useState("");
   const loadSeq = React.useRef(0);
 
   const task = tasks.find((item) => item.id === taskId) ?? null;
@@ -111,18 +120,23 @@ export function ReportBuilder({
       setFindings([]);
       setReadiness(new Map());
       setSelected(new Set());
+      setLoadError("");
       return;
     }
     const mine = ++loadSeq.current;
     let alive = true;
     setLoading(true);
+    setLoadError("");
     api
       .findings(taskId)
       .then(async (list) => {
         const ids = list.map((item) => item.finding_id ?? item.id).filter(Boolean);
         let items: DeliveryFinding[] = [];
-        if (ids.length > 0) {
-          items = listOf<DeliveryFinding>((await api.deliveryCheck(ids, taskId))?.items);
+        const batches = chunkIDs(ids, DELIVERY_CHECK_BATCH);
+        for (const batch of batches) {
+          if (!alive || mine !== loadSeq.current) return;
+          const res = await api.deliveryCheck(batch, taskId);
+          items = items.concat(listOf<DeliveryFinding>(res?.items));
         }
         if (!alive || mine !== loadSeq.current) return;
         const byId = new Map<string, DeliveryFinding>();
@@ -142,13 +156,17 @@ export function ReportBuilder({
           ),
         );
       })
-      .catch(() => {
-        if (!alive) return;
+      .catch((e: unknown) => {
+        if (!alive || mine !== loadSeq.current) return;
+        const message = (e as Error)?.message || "未知错误";
         setFindings([]);
         setReadiness(new Map());
+        setLoadError(`取漏洞交付就绪度失败：${message}`);
+        toast.error(`取漏洞交付就绪度失败：${message}`);
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (!alive || mine !== loadSeq.current) return;
+        setLoading(false);
       });
     return () => {
       alive = false;
@@ -233,17 +251,24 @@ export function ReportBuilder({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FileTextIcon className="size-4" />
-            生成交付报告
+
+            <UIText message="supplement.generateDeliveryReport" />
           </DialogTitle>
           <DialogDescription>
-            每个漏洞固定五段：标题 / 危害 / 描述 / 复现 / 修复建议。误报、已忽略、重复、SRC 拒收的进不了报告。
+
+            <UIText message="supplement.deliveryReportDescription" />
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col gap-3">
+          {loadError ? (
+            <Alert variant="destructive" role="alert">
+              <AlertDescription>{loadError}</AlertDescription>
+            </Alert>
+          ) : null}
           <FieldGroup>
             <Field>
-              <FieldLabel>任务</FieldLabel>
+              <FieldLabel><UIText message="screen.5253040db8643c" /></FieldLabel>
               <Select value={taskId} onValueChange={setTaskId}>
                 <SelectTrigger className="w-full">
                   <SelectValue placeholder="选择要出报告的任务" />
@@ -259,7 +284,7 @@ export function ReportBuilder({
             </Field>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field>
-                <FieldLabel>报告标题</FieldLabel>
+                <FieldLabel><UIText message="supplement.reportTitle" /></FieldLabel>
                 <Input
                   value={title}
                   onChange={(event) => setTitle(event.target.value)}
@@ -271,7 +296,7 @@ export function ReportBuilder({
                 />
               </Field>
               <Field>
-                <FieldLabel>委托方（可选）</FieldLabel>
+                <FieldLabel><UIText message="supplement.clientOptional" /></FieldLabel>
                 <Input
                   value={client}
                   onChange={(event) => setClient(event.target.value)}
@@ -282,28 +307,30 @@ export function ReportBuilder({
             <div className="flex flex-wrap gap-x-6 gap-y-2">
               <label htmlFor="report-include-overview" className="flex items-center gap-1.5 text-sm">
                 <Switch id="report-include-overview" checked={includeOverview} onCheckedChange={setIncludeOverview} />
-                首页概览统计
+
+                <UIText message="supplement.includeOverviewStats" />
               </label>
               <label htmlFor="report-include-detailed" className="flex items-center gap-1.5 text-sm">
-                <Switch id="report-include-detailed" checked={includeDetailed} onCheckedChange={setIncludeDetailed} />附
-                Agent 写的详细报告
+                <Switch id="report-include-detailed" checked={includeDetailed} onCheckedChange={setIncludeDetailed} /><UIText message="supplement.includeAgentDetailedReport" />
               </label>
               <label htmlFor="report-allow-incomplete" className="flex items-center gap-1.5 text-sm">
                 <Switch id="report-allow-incomplete" checked={allowIncomplete} onCheckedChange={setAllowIncomplete} />
-                允许带内容不全的漏洞
+
+                <UIText message="supplement.allowIncompleteFindings" />
               </label>
             </div>
           </FieldGroup>
 
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">选择漏洞</span>
+            <span className="text-sm font-medium"><UIText message="screen.60ca9f88d3eac3" /></span>
             <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-              {visible.length} 条
+              {visible.length}  <UIText message="screen.f004f1d84cf962" />
             </Badge>
             <div className="ml-auto flex items-center gap-3">
               <label htmlFor="report-show-all" className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Switch id="report-show-all" checked={showAll} onCheckedChange={setShowAll} />
-                显示进不了报告的
+
+                <UIText message="supplement.showIneligibleFindings" />
               </label>
               <Button
                 type="button"
@@ -320,7 +347,7 @@ export function ReportBuilder({
 
           {problems.length > 0 ? (
             <Alert variant="destructive">
-              <AlertTitle>这些漏洞还不能进报告</AlertTitle>
+              <AlertTitle><UIText message="supplement.findingsNotReadyTitle" /></AlertTitle>
               <AlertDescription>
                 <ul className="ml-4 list-disc space-y-0.5">
                   {problems.map((problem) => (
@@ -330,13 +357,15 @@ export function ReportBuilder({
                     </li>
                   ))}
                 </ul>
-                补齐后重新生成；内容不全的也可以勾上「允许带内容不全的漏洞」。
+
+                <UIText message="supplement.findingsNotReadyHint" />
               </AlertDescription>
             </Alert>
           ) : null}
           {notReady.length > 0 && !allowIncomplete ? (
             <p className="text-xs text-muted-foreground">
-              勾选里有 {notReady.length} 条内容不全（四段有缺），默认会被拦下；要带上就勾「允许带内容不全的漏洞」。
+
+              <UIText message="supplement.selectionContainsPrefix" /> {notReady.length}  <UIText message="supplement.selectionIncompleteSuffix" />
             </p>
           ) : null}
 
@@ -359,7 +388,8 @@ export function ReportBuilder({
 
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            取消
+
+            <UIText message="screen.2cd0f3be8738a8" />
           </Button>
           <Button type="button" onClick={() => void generate()} disabled={generating || !taskId || selected.size === 0}>
             {generating ? <Loader2Icon className="animate-spin" /> : <SparklesIcon />}
@@ -426,7 +456,7 @@ function FindingRow({
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
           <span>{statusMeta("finding", finding.status).label}</span>
-          {state?.missing && state.missing.length > 0 ? <span>缺：{state.missing.join("、")}</span> : null}
+          {state?.missing && state.missing.length > 0 ? <span><UIText message="supplement.missingLabel" />{state.missing.join("、")}</span> : null}
           {!deliverable && state?.ineligible_reason ? <span>{state.ineligible_reason}</span> : null}
         </div>
       </div>
@@ -453,14 +483,15 @@ function FindingPicker({
   if (!hasTask) {
     return (
       <div className="flex min-h-[12rem] items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
-        先选任务，再勾要写进报告的漏洞。
+
+        <UIText message="supplement.selectTaskFirst" />
       </div>
     );
   }
   if (loading) {
     return (
       <div className="flex min-h-[12rem] items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
-        <Spinner className="mr-2" /> 加载漏洞…
+        <Spinner className="mr-2" />  <UIText message="supplement.loadingFindings" />
       </div>
     );
   }
@@ -468,7 +499,8 @@ function FindingPicker({
     return (
       <div className="flex min-h-[12rem] flex-col items-center justify-center gap-2 rounded-lg border border-dashed text-center text-sm text-muted-foreground">
         <FileTextIcon className="size-6 opacity-40" />
-        这个任务没有可交付的漏洞；打开「显示进不了报告的」可以看全部。
+
+        <UIText message="supplement.noDeliverableFindings" />
       </div>
     );
   }

@@ -88,6 +88,12 @@ func resolveWrapupTurns(agentKey string) int {
 	return WrapupTurnsDefault(agentKey)
 }
 
+// settlementDisabledShellTools 是收尾阶段禁用的命令执行面：Bash + 全部 5 个交互式
+// shell 工具。interactive_shell 默认对 planner/worker/mainagent/auto 开着，收尾 turn
+// 里若只禁 Bash，shell_open/shell_send 等仍留在 schema 里且能被执行（Windows 上 PTY
+// 不支持只是报错，Linux/VPS 上真能跑），「不要再运行任何命令/探测」的收尾纪律就漏了。
+var settlementDisabledShellTools = []string{"Bash", "shell_open", "shell_send", "shell_read", "shell_close", "shell_list"}
+
 // wrapupSettlement builds the settlement config for an agent's run. Prompt and the
 // turn budget are admin-editable per agent; disabled tools are code-owned policy so
 // a user can't edit away the "stop probing" guardrail. Resolved fresh each run

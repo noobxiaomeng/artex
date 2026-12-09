@@ -4,9 +4,11 @@
 package llmhttp
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -33,16 +35,38 @@ func newClient(rawProxy string, headerTimeout time.Duration) (*http.Client, erro
 	} else {
 		proxyURL, err := url.Parse(rawProxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", rawProxy, err)
+			// url.Parse may include raw credentials in its error. Return only the
+			// masked address and a generic reason at this external boundary.
+			return nil, fmt.Errorf("llm: invalid proxy %s: malformed URL", maskUserinfo(rawProxy))
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 			transport.Proxy = http.ProxyURL(proxyURL)
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", rawProxy)
+			return nil, fmt.Errorf("llm: proxy %s missing scheme (use http://, https:// or socks5://)", maskUserinfo(rawProxy))
 		default:
 			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
 		}
 	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: transport, CheckRedirect: noCrossHostRedirect}, nil
+}
+
+// noCrossHostRedirect prevents custom credential headers and replayable request
+// bodies from reaching a different host. Same-host redirects remain supported.
+func noCrossHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("llm: stopped after 5 redirects")
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+// Match the whole userinfo greedily, including malformed values with spaces,
+// slashes, extra '@' or newlines; partial masking would leak the password tail.
+var userinfoRE = regexp.MustCompile(`(?s)//.*@`)
+
+func maskUserinfo(s string) string {
+	return userinfoRE.ReplaceAllString(s, "//***@")
 }

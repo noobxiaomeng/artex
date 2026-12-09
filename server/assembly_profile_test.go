@@ -64,7 +64,7 @@ func profileTestFixture(t *testing.T, skills map[string]string) (*db.DB, int64, 
 			t.Fatal(err)
 		}
 	}
-	wireAgentAugment(pg, skillDir, nil)
+	wireAgentAugment(pg, skillDir, "", nil)
 	t.Cleanup(func() { agent.ToolAugment = nil })
 
 	ag, err := pg.GetAgentByKey("planner")

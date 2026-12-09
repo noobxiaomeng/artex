@@ -19,8 +19,11 @@ import (
 // 显式 redact=0 才原样导出，响应头如实标出。库里的原文不动。
 
 // exportSecrets 是夹具里埋的凭据：脱敏导出的任何位置都不该再出现它们。
+// namesecret 埋在 finding 的 name（标题）里：md/src/csv 的标题、json 的 name、md-zip 的条目名、
+// src 的「漏洞地址」都取自 Name，导出前必须一起脱。
 var exportSecrets = []string{
 	"secret-cookie", "secret-token", "qsecret", "secret-pass", "sumsecret", "evtoken", "rsecret", "rcookie",
+	"namesecret", "classsecret",
 }
 
 func seedSecretExchange(t *testing.T, s *Server, id string) {
@@ -67,8 +70,11 @@ func newExportFixture(t *testing.T) *exportFixture {
 	}
 	const evidence = "curl -s https://app.example.test/api -H 'Authorization: Bearer evtoken'"
 	const report = "## 概述\n\n详情。\n\n## 复现步骤\n\n```http\nGET /x?token=rsecret HTTP/1.1\nCookie: sid=rcookie\n```\n"
-	if _, err = s.m.pg.Exec(`UPDATE findings SET summary=$2, evidence=$3, report=$4, report_evidence_version=evidence_version WHERE id=$1`,
-		f.FindingID, "访问 https://app.example.test/me?token=sumsecret 后返回个人数据", evidence, report); err != nil {
+	// name / vulnclass 也埋凭据：导出标题取自它们（md/src/csv 标题、json 的 name、md-zip 条目名）。
+	const name = "个人数据泄露 https://app.example.test/me?token=namesecret"
+	const vulnclass = "IDOR https://app.example.test/o?token=classsecret"
+	if _, err = s.m.pg.Exec(`UPDATE findings SET name=$5, vulnclass=$6, summary=$2, evidence=$3, report=$4, report_evidence_version=evidence_version WHERE id=$1`,
+		f.FindingID, "访问 https://app.example.test/me?token=sumsecret 后返回个人数据", evidence, report, name, vulnclass); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.m.pg.Exec(`UPDATE findings SET intake_status='eligible' WHERE id=$1`, f.FindingID); err != nil {
@@ -179,8 +185,8 @@ func TestFindingsExportFormatsRedacted(t *testing.T) {
 			t.Fatalf("%s：响应头应标出已脱敏：%q", format, got)
 		}
 		raw := f.get(t, export+format+"&redact=0")
-		if !strings.Contains(raw.Body.String(), "sumsecret") {
-			t.Fatalf("%s：redact=0 应原样导出：%s", format, raw.Body.String())
+		if !strings.Contains(raw.Body.String(), "sumsecret") || !strings.Contains(raw.Body.String(), "namesecret") {
+			t.Fatalf("%s：redact=0 应原样导出（含标题里的凭据）：%s", format, raw.Body.String())
 		}
 	}
 }
@@ -194,6 +200,15 @@ func TestFindingsEvidenceZipRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := fmt.Sprintf("evidence/%s/%d/", id, bindingID)
+
+	// md-zip 的条目名取自 Name（标题）：标题里的凭据不能出现在条目名里。
+	reader, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("不是合法的 zip：%v", err)
+	}
+	for _, entry := range reader.File {
+		assertNoSecrets(t, "md-zip 条目名 "+entry.Name, entry.Name)
+	}
 
 	manifest := zipEntry(t, rec.Body.Bytes(), prefix+"manifest.json")
 	var parsed struct {
@@ -234,7 +249,7 @@ func TestFindingsEvidenceZipRedacted(t *testing.T) {
 	if strings.Contains(zipEntry(t, raw.Body.Bytes(), prefix+"manifest.json"), `"redacted"`) {
 		t.Fatal("原样导出的 manifest 不应有 redacted 标记")
 	}
-	reader, err := zip.NewReader(bytes.NewReader(raw.Body.Bytes()), int64(raw.Body.Len()))
+	reader, err = zip.NewReader(bytes.NewReader(raw.Body.Bytes()), int64(raw.Body.Len()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +264,8 @@ func TestTaskReportRedacted(t *testing.T) {
 	f := newExportFixture(t)
 	ctx := context.Background()
 	if _, err := f.Server.evidenceStore().Record(ctx, db.RecordFindingInput{
-		TaskID: f.taskID, ExplorationID: f.expID, Worker: "test", VulnClass: "TEST", Name: "带凭据的报告", Severity: "high",
+		TaskID: f.taskID, ExplorationID: f.expID, Worker: "test", VulnClass: "TEST",
+		Name: "带凭据的报告 https://app.example.test/x?token=namesecret", Severity: "high",
 		Summary:  "访问 https://app.example.test/me?token=sumsecret 后返回个人数据",
 		Evidence: "curl -s https://app.example.test/api -H 'Authorization: Bearer evtoken'",
 	}, nil); err != nil {
@@ -262,7 +278,10 @@ func TestTaskReportRedacted(t *testing.T) {
 	if got := rec.Header().Get("X-ARTEX-Redacted"); got != "1" {
 		t.Fatalf("响应头应标出已脱敏：%q", got)
 	}
-	assertContains(t, f.get(t, path+"&redact=0").Body.String(), "Bearer evtoken", "原样任务报告")
+	raw := f.get(t, path+"&redact=0").Body.String()
+	assertContains(t, raw, "Bearer evtoken", "原样任务报告")
+	// 标题行取自节点 payload 的 name：原样导出时它必须还在（否则上面的「不出现」是空话）。
+	assertContains(t, raw, "namesecret", "原样任务报告标题")
 }
 
 func TestRedactHelpers(t *testing.T) {
@@ -284,12 +303,13 @@ func TestRedactHelpers(t *testing.T) {
 	if _, ok := redactNodePayload([]byte(`{"severity":"high","cvss4_score":8.10,"summary":"普通描述"}`)); ok {
 		t.Fatal("没有凭据时不应改写 payload")
 	}
-	payload, ok := redactNodePayload([]byte(`{"summary":"见 https://a.test/x?token=abc","evidence":{"poc":"Cookie: a=b"},"cvss4_score":8.10}`))
+	// name / vulnclass 也脱：任务报告的标题行取自它们。
+	payload, ok := redactNodePayload([]byte(`{"name":"泄露 https://a.test/n?token=abc","vulnclass":"IDOR https://a.test/c?token=def","summary":"见 https://a.test/x?token=abc","evidence":{"poc":"Cookie: a=b"},"cvss4_score":8.10}`))
 	if !ok {
 		t.Fatal("有凭据时应改写 payload")
 	}
 	assertNoSecrets(t, "节点 payload", string(payload))
-	if strings.Contains(string(payload), "token=abc") || !strings.Contains(string(payload), `"cvss4_score":8.1`) {
+	if strings.Contains(string(payload), "token=abc") || strings.Contains(string(payload), "token=def") || !strings.Contains(string(payload), `"cvss4_score":8.1`) {
 		t.Fatalf("节点 payload：%s", payload)
 	}
 }

@@ -227,9 +227,7 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 			}
 		}
 		if !queuedAll {
-			// Roll the marking back; `changed` stays as-is — saving a set equal
-			// to the loaded one is an idempotent no-op.
-			fired[e.NodeID] = false
+			delete(fired, e.NodeID)
 		}
 	}
 	if changed {
@@ -252,7 +250,7 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	queuedAll := true  // #6: rejected enqueues hold the watermark back
+	queuedAll := true // #6: rejected enqueues hold the watermark back
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -288,7 +286,7 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	queuedAll := true  // #6: rejected enqueues hold the watermark back
+	queuedAll := true // #6: rejected enqueues hold the watermark back
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -325,7 +323,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	queuedAll := true  // #6: rejected enqueues hold the watermark back
+	queuedAll := true // #6: rejected enqueues hold the watermark back
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -400,7 +398,10 @@ func (sc *Scheduler) firedGoalSet() map[int64]bool {
 
 func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
 	ids := make([]int64, 0, len(set))
-	for id := range set {
+	for id, on := range set {
+		if !on {
+			continue
+		}
 		ids = append(ids, id)
 	}
 	b, _ := json.Marshal(ids)

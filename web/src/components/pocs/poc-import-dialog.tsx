@@ -28,6 +28,7 @@ import {
 } from "@/lib/poc-meta";
 import type { PocImportJob, PocImportOutcome, PocImportRoot } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { UIText } from "@/i18n/ui-text";
 
 // 与后端一致：一次上传最多 2000 个文件、单个文件 8 MiB。
 const MAX_UPLOAD_FILES = 2000;
@@ -160,12 +161,10 @@ export function PocImportDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[90vh] flex-col sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>导入 PoC 素材</DialogTitle>
+          <DialogTitle><UIText message="supplement.importPocMaterial" /></DialogTitle>
           <DialogDescription>
-            支持 nuclei / afrog / xray 模板（YAML）、通用 YAML / JSON、Markdown（可带 frontmatter）与 UTF-8
-            文本，按内容识别格式。 同一份素材重复导入是更新，不会越导越多；停用与已验证不会被改回去。
-            导入按严重度自动归类：info
-            是「信息收集」，其余是「验证」——一份实际会写文件的模板也会标成验证，要限制它请改成「利用」。
+
+            <UIText message="supplement.importPocDescription" />
           </DialogDescription>
         </DialogHeader>
 
@@ -173,7 +172,8 @@ export function PocImportDialog({
           <section className="space-y-2 rounded-lg border p-3">
             <h3 className="flex items-center gap-2 font-medium text-sm">
               <UploadIcon className="size-4 text-muted-foreground" />
-              上传文件
+
+              <UIText message="screen.bb5caa9c59767e" />
             </h3>
             <Input
               type="file"
@@ -190,7 +190,8 @@ export function PocImportDialog({
               </span>
               <Button size="sm" onClick={runUpload} disabled={uploading || files.length === 0}>
                 {uploading && <Loader2Icon data-icon="inline-start" />}
-                开始导入
+
+                <UIText message="supplement.startImport" />
               </Button>
             </div>
             {uploadOutcome ? (
@@ -198,7 +199,8 @@ export function PocImportDialog({
                 <div className="font-medium">{pocOutcomeText(uploadOutcome)}</div>
                 {uploadOutcome.formats && Object.keys(uploadOutcome.formats).length > 0 ? (
                   <div className="mt-1 text-muted-foreground">
-                    识别格式：
+
+                    <UIText message="supplement.detectedFormatsLabel" />
                     {Object.entries(uploadOutcome.formats)
                       .map(([format, count]) => `${format} ${count}`)
                       .join(" · ")}
@@ -220,10 +222,11 @@ export function PocImportDialog({
           <section className="space-y-2 rounded-lg border p-3">
             <h3 className="flex items-center gap-2 font-medium text-sm">
               <FolderInputIcon className="size-4 text-muted-foreground" />
-              导入服务器上的目录
+
+              <UIText message="supplement.importServerDirectory" />
             </h3>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-import-dir">目录路径（只能是可以导入的根目录或它里面的子目录）</Label>
+              <Label htmlFor="poc-import-dir"><UIText message="supplement.directoryPathHint" /></Label>
               <Input
                 id="poc-import-dir"
                 value={dir}
@@ -237,11 +240,12 @@ export function PocImportDialog({
               />
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-muted-foreground text-xs">可以导入的根目录：</span>
+              <span className="text-muted-foreground text-xs"><UIText message="supplement.importableRootsLabel" /></span>
               {roots === null ? <Loader2Icon className="size-3.5 animate-spin text-muted-foreground" /> : null}
               {roots !== null && liveRoots.length === 0 ? (
                 <span className="text-muted-foreground text-xs">
-                  没有（在配置文件的 poc_import_dirs 或环境变量 ARTEX_POC_IMPORT_DIRS 里配）
+
+                  <UIText message="supplement.noImportRoots" />
                 </span>
               ) : null}
               {liveRoots.map((root) => (
@@ -261,7 +265,8 @@ export function PocImportDialog({
             </div>
             {missingRoots.length > 0 ? (
               <p className="text-muted-foreground text-xs">
-                配置了但不存在的根目录（先建好目录再导入）：
+
+                <UIText message="supplement.missingImportRootsLabel" />
                 {missingRoots.map((root) => (
                   <span key={root.path} className="ml-1 font-mono">
                     {root.path}
@@ -277,19 +282,21 @@ export function PocImportDialog({
               </span>
               <Button size="sm" onClick={runDir} disabled={starting || running || dir.trim() === ""}>
                 {starting && <Loader2Icon data-icon="inline-start" />}
-                开始导入
+
+                <UIText message="supplement.startImport" />
               </Button>
             </div>
           </section>
 
           <section className="space-y-1 rounded-lg border p-3">
-            <h3 className="font-medium text-sm">目录导入任务</h3>
+            <h3 className="font-medium text-sm"><UIText message="supplement.directoryImportJobs" /></h3>
             <p className="text-muted-foreground text-xs">
-              任务只在内存里，进程重启就没了；导入按身份幂等，重跑一遍即可。
+
+              <UIText message="supplement.directoryImportJobsHint" />
             </p>
-            {jobsError ? <p className="text-destructive text-xs">读取任务失败：{jobsError}</p> : null}
+            {jobsError ? <p className="text-destructive text-xs"><UIText message="supplement.loadJobsFailed" />{jobsError}</p> : null}
             {jobs.length === 0 ? (
-              <p className="py-2 text-center text-muted-foreground text-xs">还没有目录导入任务</p>
+              <p className="py-2 text-center text-muted-foreground text-xs"><UIText message="supplement.noDirectoryImportJobs" /></p>
             ) : (
               <ul className="divide-y">
                 {jobs.map((job) => {
@@ -314,7 +321,8 @@ export function PocImportDialog({
                           <div className="mt-0.5 text-xs">{pocJobText(job)}</div>
                           {job.state === "running" && job.current ? (
                             <div className="truncate text-muted-foreground text-xs" title={job.current}>
-                              正在处理：{job.current}
+
+                              <UIText message="supplement.processingLabel" />{job.current}
                             </div>
                           ) : null}
                           <div className="text-[11px] text-muted-foreground tabular-nums">
@@ -347,7 +355,8 @@ export function PocImportDialog({
                         </div>
                         {job.state === "running" ? (
                           <Button size="xs" variant="outline" onClick={() => void dismissJob(job)}>
-                            取消
+
+                            <UIText message="screen.2cd0f3be8738a8" />
                           </Button>
                         ) : (
                           <Button
@@ -371,7 +380,8 @@ export function PocImportDialog({
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
+
+            <UIText message="screen.3fd47edce45b36" />
           </Button>
         </DialogFooter>
       </DialogContent>

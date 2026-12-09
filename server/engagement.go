@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/engagement"
 	"github.com/Autumn-27/artex/taskprofile"
@@ -190,6 +192,20 @@ func (v taskEngagementView) dto(t *Task) taskEngagementDTO {
 // syncTaskEngagement 重算一个任务的作战进度并落库：读人工确认与阶段覆盖 → 汇任务数据 → 推导 →
 // 存快照，并把当前阶段同步到内存句柄（任务列表的阶段徽章读它）。没绑模式回 errNoEngagement。
 func syncTaskEngagement(ctx context.Context, pg *db.DB, t *Task) (taskEngagementView, error) {
+	view, err := loadEngagementView(ctx, pg, t)
+	if err != nil {
+		return taskEngagementView{}, err
+	}
+	if err := pg.SaveEngagementSnapshot(ctx, taskNumber(t), view.progress); err != nil {
+		return taskEngagementView{}, err
+	}
+	t.setEngagementStage(view.progress.CurrentStage)
+	return view, nil
+}
+
+// loadEngagementView 只读推导一次作战进度：不落快照、不改内存里的阶段徽章。
+// 没绑模式回 errNoEngagement。
+func loadEngagementView(ctx context.Context, pg *db.DB, t *Task) (taskEngagementView, error) {
 	mode := engagementModeOf(t)
 	if mode == nil {
 		return taskEngagementView{}, errNoEngagement
@@ -205,10 +221,6 @@ func syncTaskEngagement(ctx context.Context, pg *db.DB, t *Task) (taskEngagement
 	}
 	signals.TaskTerminal = db.IsTerminal(t.lifecycleSnapshot().Status)
 	progress := mode.Derive(signals, state.ManualGates).WithStage(state.StageOverride)
-	if err := pg.SaveEngagementSnapshot(ctx, id, progress); err != nil {
-		return taskEngagementView{}, err
-	}
-	t.setEngagementStage(progress.CurrentStage)
 	return taskEngagementView{mode: mode, state: state, progress: progress}, nil
 }
 
@@ -229,6 +241,56 @@ func (e *Engine) refreshEngagement(t *Task) {
 	if _, err := syncTaskEngagement(ctx, e.profileDB(), t); err != nil {
 		log.Printf("[engagement] task %s 刷新作战进度失败: %v", t.ID, err)
 	}
+}
+
+// engagementStatusTimeout 是注入查询的独立超时：planner 的 ctx 可能挂很久，
+// 5 条只读查询不能无限等连接池（上限 32）。
+var engagementStatusTimeout = 5 * time.Second
+
+// engagementStatusLoader 包一层 loadEngagementView，仅测试可替换以计数/注入错误，
+// 用来证明「非作战任务零 DB 读取」。
+var engagementStatusLoader = func(ctx context.Context, pg *db.DB, t *Task) (taskEngagementView, error) {
+	return loadEngagementView(ctx, pg, t)
+}
+
+// engagementStatusMax 是阶段状态段的字数上限（rune）。环境变量进程启动时读一次：
+// ARTEX_ENGAGEMENT_STATUS_MAX，0 = 关闭注入，非法/负数回落默认值。
+func engagementStatusMax() int {
+	if v, err := strconv.Atoi(os.Getenv("ARTEX_ENGAGEMENT_STATUS_MAX")); err == nil && v >= 0 {
+		return v
+	}
+	return engagement.DefaultStatusMax
+}
+
+// engagementStatusLine 给 planner 本轮准备一段阶段状态文字；不注入时返回 ""。
+//
+// 零开销：先同步读内存里的模式字段（profileMu.RLock）——没绑模式 / pg 为 nil / max<=0
+// 都立即返回，不调 loader、不读库。绑了模式才走 loader + StatusHint，查询带独立超时。
+// 读库或推导出错只记一行日志并返回 ""：这是增强，不是安全闸门，不阻断本轮
+// （与档位装载失败「拒绝本轮」相反）。
+func engagementStatusLine(ctx context.Context, pg *db.DB, t *Task, max int) string {
+	if t.engagementMode() == "" || pg == nil || max <= 0 {
+		return ""
+	}
+	qctx, cancel := context.WithTimeout(ctx, engagementStatusTimeout)
+	defer cancel()
+	view, err := engagementStatusLoader(qctx, pg, t)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("[engagement] task %s 推导阶段状态失败（本轮不注入）: %v", t.ID, err)
+		}
+		return ""
+	}
+	return engagement.StatusHint(view.progress, max)
+}
+
+// withEngagementStatus 在不改变档位语义的前提下给 planner 本轮 ctx 挂阶段状态。
+// 只用在普通规划轮（终局轮不注入）；失败只记日志。
+func (e *Engine) withEngagementStatus(ctx context.Context, t *Task) context.Context {
+	if line := engagementStatusLine(ctx, e.profileDB(), t, engagementStatusMax()); line != "" {
+		return agent.WithEngagementStatus(ctx, line)
+	}
+	return ctx
 }
 
 func (s *Server) listEngagementModes(w http.ResponseWriter, _ *http.Request) {

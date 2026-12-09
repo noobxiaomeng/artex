@@ -18,8 +18,8 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/artex/internal/dbtest"
+	"github.com/Autumn-27/artex/redact"
 )
 
 type replayFixture struct {

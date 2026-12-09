@@ -64,12 +64,14 @@ test("空档位显示通用档的名字，未知档位原样返回", () => {
 test("建任务面板把选档位的那一栏叫「档位」，「模式」只出现在作战模式上", () => {
   // 面板文案没有组件级测试，只能在源码上钉：标签是「档位」而不是「任务模式」，提示里不再把档位叫成「SRC 模式」。
   const page = readFileSync(new URL("../app/(main)/function/tasks/page.tsx", import.meta.url), "utf8");
-  assert.match(page, /<Label>档位<\/Label>/);
+  assert.match(page, /<Label>\{translate\("taskUI\.tier"\)\}<\/Label>/);
   assert.doesNotMatch(page, /<Label>任务模式<\/Label>/);
   assert.doesNotMatch(page, /SRC 模式/);
   // 作战模式那一段的说明指向下面那一栏，用词要跟标签一致。
   const picker = readFileSync(new URL("../components/engagement/engagement-mode-picker.tsx", import.meta.url), "utf8");
-  assert.match(picker, /下面的「档位」/);
+  const dictionary = readFileSync(new URL("../i18n/supplement-ui-messages.ts", import.meta.url), "utf8");
+  assert.match(picker, /<UIText message="supplement\.engagementModeDescription" \/>/);
+  assert.match(dictionary, /下面的「档位」管能做什么/);
   assert.doesNotMatch(picker, /任务模式/);
 });
 
@@ -171,6 +173,8 @@ test("发现度量页按 task_mode 切片的那张图不叫「任务模式」，
   // task_mode（standard / src）是档位出现之前的旧字段；叫「任务模式」会让人以为是作战模式或档位。
   const page = readFileSync(new URL("../app/(main)/function/metrics/page.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(page, /按任务模式/);
-  assert.match(page, /title="按任务 mode（standard \/ src；档位出现之前的旧字段）"/);
+  assert.match(page, /title=\{ui\("metrics\.byTaskMode"\)\}/);
+  const messages = readFileSync(new URL("../i18n/metrics-messages.ts", import.meta.url), "utf8");
+  assert.match(messages, /"metrics\.byTaskMode": \["按任务 mode（standard \/ src；档位出现之前的旧字段）"/);
   assert.doesNotMatch(page, /暂无模式维度数据/);
 });

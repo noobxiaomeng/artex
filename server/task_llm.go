@@ -991,6 +991,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+	// 激活 profile 只经 llmStateSnapshot 读：setLLMState 在 t.llmMu 下改写该字段，
+	// 这里只持 s.taskAgentMu，直接解引用是跨锁读写同一字段。
+	llmState := t.llmStateSnapshot()
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
@@ -1004,7 +1007,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	})
 	wk.SetSrcRules(s.taskSrcRulesFor(t.ID))
 	wk.SetSrcLowGate(s.srcLowGateFor(t.ID))
-	wk.SetFindingProvenance(s.findingProvenanceFor(t, t.ActiveLLMProfileID))
+	wk.SetFindingProvenance(s.findingProvenanceFor(t, llmState.ActiveID))
 	// 数据驱动 skill 点名：扫 skillDir 解析 frontmatter triggers，按 worker 可见性过滤。
 	// bundle 有缓存（taskAgents），仅在重建时重扫——8 个 SKILL.md 的磁盘读可接受。
 	wk.SetSkillTriggers(func() []agent.SkillTrigger {
@@ -1028,7 +1031,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	})
 	pl.SetSrcRules(s.taskSrcRulesFor(t.ID))
 	pl.SetSrcLowGate(s.srcLowGateFor(t.ID))
-	pl.SetFindingProvenance(s.findingProvenanceFor(t, t.ActiveLLMProfileID))
+	pl.SetFindingProvenance(s.findingProvenanceFor(t, llmState.ActiveID))
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
@@ -1143,10 +1146,11 @@ func (s *Server) dedicatedWorkerForTask(t *Task, agentKey string) (*agent.Worker
 	if a == nil || !a.Enabled {
 		return nil, fmt.Errorf("agent %s 不存在或已停用", agentKey)
 	}
-	if bundle := s.bundleForTask(t); bundle != nil {
-		if w := bundle.dedicatedWorkers[agentKey]; w != nil {
-			return w, nil
-		}
+	// Fast path under the same lock that guards the map write below: reading
+	// bundle.dedicatedWorkers outside taskAgentMu is an unsynchronized map read
+	// racing a map write (a fatal runtime error, not just a stale value).
+	if w := s.lockedDedicatedWorker(t.ID, agentKey); w != nil {
+		return w, nil
 	}
 	s.agentsForTask(t) // 确保 bundle 就位（含 taskAgents 写入）
 	bundle := s.bundleForTask(t)
@@ -1176,8 +1180,9 @@ func (s *Server) dedicatedWorkerForTask(t *Task, agentKey string) (*agent.Worker
 	})
 	worker.SetSrcRules(s.taskSrcRulesFor(t.ID))
 	worker.SetSrcLowGate(s.srcLowGateFor(t.ID))
-	// 专职 agent 不经 pinned profile，provenance 随任务当前激活链路。
-	worker.SetFindingProvenance(s.findingProvenanceFor(t, t.ActiveLLMProfileID))
+	// 专职 agent 不经 pinned profile，provenance 随任务当前激活链路（快照读，
+	// 与 setLLMState 的 llmMu 写入互斥）。
+	worker.SetFindingProvenance(s.findingProvenanceFor(t, t.llmStateSnapshot().ActiveID))
 	worker.SetSkillTriggers(func() []agent.SkillTrigger {
 		return s.skillTriggersFor(agentKey)
 	})
@@ -1192,6 +1197,19 @@ func (s *Server) dedicatedWorkerForTask(t *Task, agentKey string) (*agent.Worker
 	worker.SetConstraintInject(s.constraintInjectWorker)
 	bundle.dedicatedWorkers[agentKey] = worker
 	return worker, nil
+}
+
+// lockedDedicatedWorker 在 taskAgentMu 内读任务 bundle 的专职 worker 缓存。
+// dedicatedWorkers 的写也在同一把锁里（下方 dedicatedWorkerForTask），锁外读会与写构成
+// 未同步的 map 读写（Go 运行时的 fatal 路径）。
+func (s *Server) lockedDedicatedWorker(taskID, agentKey string) *agent.Worker {
+	s.taskAgentMu.Lock()
+	defer s.taskAgentMu.Unlock()
+	bundle := s.taskAgents[taskID]
+	if bundle == nil {
+		return nil
+	}
+	return bundle.dedicatedWorkers[agentKey]
 }
 
 // bundleForTask 读取任务 bundle（无则 nil），不触发构建。

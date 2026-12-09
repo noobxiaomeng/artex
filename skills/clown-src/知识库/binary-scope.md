@@ -1,7 +1,7 @@
 > 外部弹药需 scope granted：本篇管 pwn/固件面的**适用场景、样本纪律、报告口径**；exploit 工程化在外部 `pwn-chain`、固件链在 `firmware-pentest`、逆向在 `ghidra-reverse`/`ida-reverse`/`rev-*` 系列，本篇只接线不复制弹药。内存破坏类定级参考 `rules/vuln-report-format.md`；样本处理全程本地副本。
 
 
-> **外部路径说明**：下文 `~/.agents/skills/reverse-skill-router\...` 等路径为旧版工具链的历史位置，**本机不存在时直接忽略**（相关能力按关键词现场发挥或用 ARTEX 平台工具替代）。
+> **外部路径说明**：下文部分路径为原技能生态的旧位置，**本机不存在时直接忽略**（相关能力按关键词现场发挥或用 ARTEX 平台工具替代）。
 
 ## 何时开
 

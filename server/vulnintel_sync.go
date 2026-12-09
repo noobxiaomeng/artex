@@ -289,7 +289,9 @@ func (sy *vulnintelSyncer) sweepNVD(ctx context.Context, st *db.SyncState, prog 
 			if len(windows) > 0 && !prog.WindowStart.Before(windows[len(windows)-1].End) {
 				wi = len(windows)
 			} else {
-				prog.Index = 0
+				// 从头取：wi 也要一起复位——IndexFunc 返回的是 -1，留着它下一步就是 windows[-1] 越界。
+				// WindowsDone 一并清零：否则第一个窗口取完之前，界面进度会沿用崩溃前的大值。
+				wi, prog.Index, prog.WindowsDone = 0, 0, 0
 			}
 		}
 	}
@@ -506,27 +508,31 @@ func (rt *vulnintelRuntime) wake() {
 // startVulnIntelSync 起同步引擎的循环。只有连着库的实例才调。
 func (s *Server) startVulnIntelSync(rt *vulnintelRuntime) {
 	s.vulnIntel = rt
-	go s.runVulnIntelLoop()
+	s.startBackground(s.runVulnIntelLoopContext)
 }
 
 // runVulnIntelLoop 是同步引擎的循环：起来缓一会儿先跑一轮，之后按间隔跑，手动触发与改设置会把它踢醒；
 // 启动延迟里被踢也立刻跑（接口回的是 202「已开始」，不能实际上没反应）。上下文结束就退出。停用时不空转，
 // 只慢慢看开关。
 func (s *Server) runVulnIntelLoop() {
+	s.runVulnIntelLoopContext(s.ctx)
+}
+
+func (s *Server) runVulnIntelLoopContext(ctx context.Context) {
 	rt := s.vulnIntel
 	timer := time.NewTimer(rt.startupDelay)
 	defer timer.Stop()
 	select {
-	case <-s.ctx.Done():
+	case <-ctx.Done():
 		return
 	case <-rt.kickCh:
 	case <-timer.C:
 	}
-	for s.ctx.Err() == nil {
-		err := s.runVulnIntelRound(s.ctx)
+	for ctx.Err() == nil {
+		err := s.runVulnIntelRound(ctx)
 		switch {
 		case err == nil || errors.Is(err, errVulnIntelBusy) || errors.Is(err, errVulnIntelDisabled):
-		case s.ctx.Err() != nil:
+		case ctx.Err() != nil:
 			// 停机把这一轮打断的，不算失败。
 		default:
 			log.Printf("[vulnintel] 这一轮同步失败，下个周期再试：%v", err)
@@ -541,7 +547,7 @@ func (s *Server) runVulnIntelLoop() {
 		}
 		timer.Reset(wait)
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-rt.kickCh:
 		case <-timer.C:
@@ -822,6 +828,22 @@ func (s *Server) vulnintelPutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Proxy != nil {
 		proxy := strings.TrimSpace(*req.Proxy)
+		// 回给界面的代理地址里口令被打码成 ***（vulnintelMaskProxy），界面把表单原样 PUT 回来时就会
+		// 带着字面量 ***。它不是口令：换回已保存的原值，只让管理员改主机 / 端口 / 账号。没有可恢复的
+		// 原口令时不能把 *** 落库——那会让 NVD/KEV/EPSS 取数认证失败、真实口令再也取不回。
+		if vulnintelMaskedProxy(proxy) {
+			saved, _, serr := pg.GetSetting(db.SettingVulnIntelProxy)
+			if serr != nil {
+				writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+				return
+			}
+			merged, ok := vulnintelRestoreMaskedProxy(proxy, saved)
+			if !ok {
+				writeErr(w, http.StatusBadRequest, "代理口令已隐藏，请重新输入完整地址")
+				return
+			}
+			proxy = merged
+		}
 		if proxy != "" {
 			if _, err := feedParseProxyURL(proxy); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())

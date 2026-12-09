@@ -19,10 +19,10 @@ import (
 
 func TestStanceRuntimeFields(t *testing.T) {
 	tests := []struct {
-		name      string
-		raw       string
-		wantSt    string
-		wantTail  string
+		name     string
+		raw      string
+		wantSt   string
+		wantTail string
 	}{
 		{name: "空串归 standard", raw: "", wantSt: "standard", wantTail: ""},
 		{name: "standard 通过", raw: "standard", wantSt: "standard", wantTail: ""},

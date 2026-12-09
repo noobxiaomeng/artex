@@ -162,8 +162,14 @@ func (s *Server) updateTaskCategory(w http.ResponseWriter, r *http.Request) {
 		writeTaskCategoryError(w, err)
 		return
 	}
-	task, _ := s.m.Task(taskID)
-	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
+	// 与 updateTaskMetadata 对齐：SetTaskCategory 成功不代表任务还在内存里（并发删除），
+	// taskDTO / taskDTOWithMetrics 会读 llmStateSnapshot，nil 接收者必 panic。
+	task, ok := s.m.Task(taskID)
+	if !ok || task == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, taskDTOWithMetrics(task, s.resolvedTaskStatus(task)))
 }
 
 // batchCategoryItem reports one requested task. Unlike batch pause/resume there

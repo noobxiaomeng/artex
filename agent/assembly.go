@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/artex/taskprofile"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -232,6 +233,17 @@ func hasTool(tools []actool.CoreTool, name string) bool {
 		}
 	}
 	return false
+}
+
+// Install the guarded handler before ToolResolve decorates it with DB defaults.
+func guardedDefaultTools() []actool.CoreTool {
+	tools := actool.DefaultTools()
+	for i, t := range tools {
+		if t.Name() == "Bash" {
+			tools[i] = toolguard.NewBash()
+		}
+	}
+	return tools
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The

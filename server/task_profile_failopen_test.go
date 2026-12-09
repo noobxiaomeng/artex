@@ -339,7 +339,7 @@ func TestTriggeredTaskConversationCarriesProfileRuntime(t *testing.T) {
 	if seen == nil || seen.Key != "redteam" {
 		t.Fatalf("带任务会话的 ctx 上没有该任务的档位 Runtime: %+v", seen)
 	}
-	if got := agent.FilterSkillNamesByProfile(seen, []string{"clown-src", "keep-me"}); len(got) != 1 || got[0] != "keep-me" {
+	if got := agent.FilterSkillNamesByProfile(seen, []string{"fofa-src", "keep-me"}); len(got) != 1 || got[0] != "keep-me" {
 		t.Fatalf("红队档禁用技能未被过滤: %v", got)
 	}
 	if !agent.MCPNameAllowed(seen, "keep-me") || agent.MCPNameAllowed(seen, "burp") {

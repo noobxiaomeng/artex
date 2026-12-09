@@ -11,9 +11,9 @@ Grep 配方、`config.json` 模板与排障。所有 grep 针对 `js/` 目录执
 | `harvest_static.py` | endpoint 正则、webpack/Vite manifest 解析、微前端 publicPath、重试/并发 |
 | `runtime_harvest.js` | observationMode、neutralize 字段名与成功值、stub 匹配规则与 body 结构、routes 来源、WS 录制、`waitUntil`/`routeTimeout`/`proxy` |
 | `preload.js` | `loginPathRe`、L1 stubs、`neutralize.fields`、`apiPattern`、是否启用 L3、`recordDetail`、`observe.*`、`neutralizeVueRouter` |
-| `spider_mpa.py` | `--exclude` 破坏性链接、cookie、depth/max、同域过滤 |
+| `spider_mpa.py` | `--include` 显式放行有副作用的链接（默认拒绝状态变更动词）、cookie、depth/max、同域过滤；`--exclude` 只是关键词启发式 |
 | `extract_route_map.py` | `routeMap` / `routeLink` 正则、KEY 命名模式 |
-| `build_perm_tree.py` | `userRouteAuth` 解析、`ROOTS`/`PREFIX_PARENT` 层级启发式、stub 外层字段名 |
+| `build_perm_tree.py` | `userRouteAuth` 解析（一条对结束符/空白宽容的正则，且按「能否解析出条目」选文件）、`ROOTS`/`PREFIX_PARENT` 层级启发式、stub 外层字段名 |
 | `config.json` | 以上全部站点专属参数的统一入口 |
 
 调整后的文件建议放在任务工作目录（如 `recon/`），报告中注明相对参考脚本的具体改动。

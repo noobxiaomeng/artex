@@ -76,11 +76,13 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 | 机制 | 落点 | 作用 |
 |---|---|---|
-| 内置拦截规则 v11 | `db/intercept_defaults_v4…v11` | 含「本机凭据裸读」「破坏 ARTEX 自身」等宿主自保规则，按解析出来的**路径**判而非字符串 |
+| 内置拦截规则 v12 | `db/intercept_defaults_v4…v12` | 含「本机凭据裸读」「破坏 ARTEX 自身」等宿主自保规则，按解析出来的**路径**判而非字符串 |
 | L3 语义判官 | `intercept/closed_judge.go` | 闭式问句——模型只答 8 个固定问题、裁决在代码、失败转人工 |
 | 执行者 shell 白名单环境 | `agent/shellenv.go` | 模型发起的子进程从白名单出发，名字像密钥的变量硬线不进 shell |
 | 执行者沙箱 | `agent/execsandbox.go` | Linux 下 bubblewrap，只读文件系统，可写只有任务目录、`/tmp`、执行者家目录 |
-| 装配自检 | 70 项 | 含「专职 agent 必须登记」这类结构性检查 |
+| 流量按任务隔离 | `traffic/task_scope.go`、`server/traffic_task_scope.go` | 模型的流量读取只限本轮运行绑定的任务（含人工追问轮），归属读不出时拒读；LLM 代理凭据全程打码 |
+| 工具子进程资源上限 | `internal/toolguard/`、SDK `tool/resguard` | 超时与内存上限，超限击杀并向模型报告；容器层 compose 限额 |
+| 装配自检 | 70+ 项 | 含「专职 agent 必须登记」这类结构性检查 |
 
 ### 7. 工程与运维
 
@@ -90,20 +92,20 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 ### 8. 相对上游的已知缺口
 
-诚实地列出本分支尚未合并的上游能力（原版有、本分支暂时没有）：
+诚实地列出本分支尚未合并的上游能力（原版有、本分支暂时没有）。12-09 的一次上游合并已补上一批（标注）：
 
 | 上游能力 | 上游版本 | 说明 |
 |---|---|---|
-| 一键备份与迁移 | v0.3.31 | 整包含库/工作区/流量/证据/证书/skills |
+| 一键备份与迁移 | v0.3.31 | ✅ 已随 12-09 合并补齐（任务归档打包） |
 | MCP 服务端 `/mcp` | v0.3.30 | 外部智能体接入；本分支只有 MCP **客户端** |
-| 任务续跑编排（`resume_task` 等） | v0.3.32 | 本分支能恢复暂停任务，但不能追加目标重新激活终态任务 |
-| 原生 Gemini 协议 | v0.3.31 | 本分支的 LLM 池走 openai-responses / anthropic |
+| 任务续跑编排（`resume_task` 等） | v0.3.32 | ✅ 已随 12-09 合并补齐（提示词目录与恢复编排） |
+| 原生 Gemini 协议 | v0.3.31 | ✅ 已随 12-09 合并补齐（provider 可选 gemini） |
 | Worker 并发热更新 | v0.3.31 | 本分支的 `worker_count` 只能在建任务时定 |
-| 发现手工备注与编辑 | v0.3.32 | `findings` 表没有 `remark` 列 |
+| 发现手工备注与编辑 | v0.3.32 | ✅ 已随 12-09 合并补齐（`findings.remark`） |
 | 任务只读文件浏览 | v0.3.29 | 本分支有全局 workspace，缺「按任务」入口与目录 ZIP |
-| 容器与工具资源上限 | v0.3.32 | **本分支的 compose 无任何内存/进程数上限** |
+| 容器与工具资源上限 | v0.3.32 | ✅ 已补齐并超出（compose 限额 + 工具子进程内存/超时守卫） |
 | 拦截审批轻量轮询 | v0.3.32 | 待审列表仍是全量拉取 + 全表计数 |
-| 英文界面 i18n | v0.3.28 | 本分支仅部分覆盖 |
+| 英文界面 i18n | v0.3.28 | 本分支覆盖了一部分，未宣称完整 |
 
 ### 9. 本分支已知的自身问题
 
@@ -274,7 +276,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ### 方式五：构建跨平台 Release 压缩包
 
-> **关于 `norma` SDK**：agent 能力由 `norma` SDK 提供。上游 `Autumn-27/norma` 仓库已下线，本仓库通过 `go.mod` 的 `replace` 指向公开镜像 [noobxiaomeng/artex-norma-custom](https://github.com/noobxiaomeng/artex-norma-custom) 的 `v0.4.3-artex.1` 标签——它在 v0.4.3 基础上叠加了本分支需要的补丁（`BashBaseEnv` 基底环境白名单、`ShellWrapHook` 执行者沙箱钩子）。`go build ./...` 无需任何额外配置即可完成。
+> **关于 `norma` SDK**：agent 能力由 `norma` SDK 提供。上游 `Autumn-27/norma` 仓库已下线，本仓库通过 `go.mod` 的 `replace` 指向公开镜像 [noobxiaomeng/artex-norma-custom](https://github.com/noobxiaomeng/artex-norma-custom) 的 `v0.4.3-artex.2` 标签——它在 v0.4.3 基础上叠加了本分支需要的补丁（`BashBaseEnv` 基底环境白名单、`ShellWrapHook` 执行者沙箱钩子、工具子进程资源守卫、流式与转录加固）。`go build ./...` 无需任何额外配置即可完成。
 
 `build.sh` 会先构建并嵌入前端，再使用 Go linker 去除调试信息，并将发布文件压缩为 zip。Release 模式默认生成 Linux amd64/arm64、macOS amd64/arm64 和 Windows amd64 的 zip 包：
 

@@ -28,8 +28,8 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/redact"
 )
 
 // replayArchive 是一次发送的留档上下文：带了归属任务才有，不带就是 nil（不留档）。

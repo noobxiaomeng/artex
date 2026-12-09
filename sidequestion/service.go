@@ -34,6 +34,9 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 				out.ToolUse = true
 			case llm.SEMessageStart, llm.SEMessageDelta:
 				out.Usage.Add(ev.Usage)
+				if ev.Type == llm.SEMessageDelta && ev.StopReason != "" {
+					complete = true
+				}
 			case llm.SEMessageStop:
 				complete = true
 			}

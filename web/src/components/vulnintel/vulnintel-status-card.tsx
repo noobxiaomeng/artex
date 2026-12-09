@@ -10,6 +10,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { VulnIntelSource, VulnIntelStatus } from "@/lib/types";
 import {
@@ -38,6 +39,7 @@ export function VulnIntelStatusCard({
   error: string;
   onReload: () => void;
 }) {
+  const { ui, liveUI } = useUITranslation();
   const [busy, setBusy] = React.useState<Busy>(null);
   const running = status?.running === true;
 
@@ -45,11 +47,11 @@ export function VulnIntelStatusCard({
     setBusy("sync");
     try {
       await api.vulnintelSync();
-      toast.success("已开始同步：进度看这张卡");
+      toast.success(liveUI("vulnintel.syncStarted"));
       onReload();
     } catch (err) {
       // 409 的两句话（正在同步 / 已停用）后端已经写成给人看的，原样转达。
-      toast.error(`同步失败：${(err as Error).message}`);
+      toast.error(liveUI("vulnintel.syncFailed", { message: (err as Error).message }));
     } finally {
       setBusy(null);
     }
@@ -59,10 +61,10 @@ export function VulnIntelStatusCard({
     setBusy("enabled");
     try {
       await api.saveVulnIntelSettings({ enabled });
-      toast.success(enabled ? "已启用漏洞情报同步" : "已停用漏洞情报同步");
+      toast.success(liveUI(enabled ? "vulnintel.syncEnabled" : "vulnintel.syncDisabled"));
       onReload();
     } catch (err) {
-      toast.error(`保存失败：${(err as Error).message}`);
+      toast.error(liveUI("vulnintel.saveFailed", { message: (err as Error).message }));
     } finally {
       setBusy(null);
     }
@@ -80,13 +82,13 @@ export function VulnIntelStatusCard({
                 disabled={busy !== null || status === null}
                 onCheckedChange={(value) => void setEnabled(value)}
               />
-              <Label htmlFor="vulnintel-enabled">同步</Label>
+              <Label htmlFor="vulnintel-enabled">{ui("vulnintel.sync")}</Label>
             </div>
             {status ? (
               <p className="min-w-0 break-words text-muted-foreground text-xs">
-                每 {status.sync_interval_minutes} 分钟一轮 · NVD key{" "}
-                {status.nvd_api_key_set ? "已设置" : "未设置（NVD 每 6.5 秒才给一页，全量加载慢）"} ·{" "}
-                {status.proxy ? `经代理 ${status.proxy}` : "直连"}
+                {ui("vulnintel.syncSchedule", { minutes: status.sync_interval_minutes })}{" "}
+                {ui(status.nvd_api_key_set ? "vulnintel.keySet" : "vulnintel.keyUnset")} ·{" "}
+                {status.proxy ? ui("vulnintel.viaProxy", { proxy: status.proxy }) : ui("common.direct")}
               </p>
             ) : null}
           </div>
@@ -101,13 +103,13 @@ export function VulnIntelStatusCard({
             ) : (
               <RefreshCwIcon data-icon="inline-start" />
             )}
-            {running ? "同步中…" : "立即同步"}
+            {ui(running ? "vulnintel.syncing" : "vulnintel.syncNow")}
           </Button>
         </div>
 
-        {error ? <p className="text-destructive text-xs">读取同步状态失败：{error}</p> : null}
+        {error ? <p className="text-destructive text-xs">{ui("vulnintel.statusFailed", { message: error })}</p> : null}
         {status && !status.enabled ? (
-          <p className="text-muted-foreground text-xs">已停用：库里的条目还能查，但不再同步。</p>
+          <p className="text-muted-foreground text-xs">{ui("vulnintel.disabledHelp")}</p>
         ) : null}
 
         {status ? (
@@ -126,10 +128,10 @@ export function VulnIntelStatusCard({
                       </span>
                     </div>
                     {percent >= 0 ? (
-                      <Progress value={percent} aria-label="NVD 全量加载进度" className="h-1.5 max-w-md" />
+                      <Progress value={percent} aria-label={ui("vulnintel.nvdProgress")} className="h-1.5 max-w-md" />
                     ) : null}
                     {state?.last_error ? (
-                      <p className="break-words text-destructive text-xs">上次失败：{state.last_error}</p>
+                      <p className="break-words text-destructive text-xs">{ui("vulnintel.lastFailed", { message: state.last_error })}</p>
                     ) : null}
                   </dd>
                 </React.Fragment>
@@ -137,7 +139,7 @@ export function VulnIntelStatusCard({
             })}
           </dl>
         ) : null}
-        {status === null && !error ? <p className="text-muted-foreground text-xs">读取同步状态…</p> : null}
+        {status === null && !error ? <p className="text-muted-foreground text-xs">{ui("vulnintel.statusLoading")}</p> : null}
       </CardContent>
     </Card>
   );

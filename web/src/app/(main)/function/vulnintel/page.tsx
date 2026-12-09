@@ -17,13 +17,12 @@ import { useVulnIntelList, useVulnIntelStatus } from "@/components/vulnintel/use
 import { VulnIntelKEVBadge, VulnIntelSeverityBadge } from "@/components/vulnintel/vulnintel-badges";
 import { VulnIntelDetailSheet } from "@/components/vulnintel/vulnintel-detail-sheet";
 import { VulnIntelStatusCard } from "@/components/vulnintel/vulnintel-status-card";
-import { pocSearchIndexText } from "@/lib/poc-meta";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import type { VulnIntelCVEListItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
   VULNINTEL_CVSS_STEPS,
   VULNINTEL_DAYS_STEPS,
-  VULNINTEL_SORT_LABEL,
   VULNINTEL_SORTS,
   type VulnIntelFilterForm,
   vulnIntelCvssText,
@@ -39,6 +38,7 @@ const MAX_PRODUCT_NAMES = 3;
 const ALL = "all";
 
 function CveRow({ cve, onOpen }: { cve: VulnIntelCVEListItem; onOpen: (cve: VulnIntelCVEListItem) => void }) {
+  const { ui } = useUITranslation();
   const products = cve.products ?? [];
   // 编号列最宽 13rem：再宽的话整张表在 1440 宽的窗口里会横向溢出。
   return (
@@ -51,7 +51,7 @@ function CveRow({ cve, onOpen }: { cve: VulnIntelCVEListItem; onOpen: (cve: Vuln
           {cve.kev ? <VulnIntelKEVBadge className="h-4 px-1 text-[10px]" /> : null}
         </div>
         <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={cve.summary}>
-          {cve.summary || "（没有描述）"}
+          {cve.summary || ui("vulnintel.noDescription")}
         </div>
       </TableCell>
       <TableCell className="whitespace-nowrap text-muted-foreground text-xs tabular-nums">
@@ -77,7 +77,7 @@ function CveRow({ cve, onOpen }: { cve: VulnIntelCVEListItem; onOpen: (cve: Vuln
       <TableCell>
         {cve.local_pocs > 0 ? (
           <Badge variant="secondary" className="font-normal tabular-nums">
-            {cve.local_pocs} 条
+            {ui("vulnintel.pocCount", { count: cve.local_pocs })}
           </Badge>
         ) : (
           <span className="text-muted-foreground">—</span>
@@ -87,8 +87,8 @@ function CveRow({ cve, onOpen }: { cve: VulnIntelCVEListItem; onOpen: (cve: Vuln
         <Button
           size="icon-sm"
           variant="ghost"
-          aria-label={`查看 ${cve.id} 的详情`}
-          title="详情"
+          aria-label={ui("vulnintel.viewDetail", { id: cve.id })}
+          title={ui("vulnintel.detail")}
           onClick={() => onOpen(cve)}
         >
           <ChevronRightIcon />
@@ -114,19 +114,20 @@ function CveListBody({
   onRetry: () => void;
   onOpen: (cve: VulnIntelCVEListItem) => void;
 }) {
+  const { ui } = useUITranslation();
   if (loading && cves.length === 0 && !error) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-muted-foreground text-sm">
-        <Loader2Icon className="size-4 animate-spin" /> 加载中…
+        <Loader2Icon className="size-4 animate-spin" /> {ui("common.loading")}
       </div>
     );
   }
   if (error) {
     return (
       <div className="m-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-destructive/40 py-12 text-destructive text-sm">
-        检索失败：{error}
+        {ui("vulnintel.searchFailed", { message: error })}
         <Button size="sm" variant="outline" onClick={onRetry}>
-          重试
+          {ui("common.retry")}
         </Button>
       </div>
     );
@@ -144,12 +145,12 @@ function CveListBody({
         <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
             <TableHead className="pl-4">CVE</TableHead>
-            <TableHead>披露</TableHead>
+            <TableHead>{ui("vulnintel.published")}</TableHead>
             <TableHead>CVSS</TableHead>
             <TableHead>EPSS</TableHead>
-            <TableHead>受影响产品</TableHead>
-            <TableHead>本地 PoC</TableHead>
-            <TableHead className="sr-only">详情</TableHead>
+            <TableHead>{ui("vulnintel.products")}</TableHead>
+            <TableHead>{ui("vulnintel.localPocs")}</TableHead>
+            <TableHead className="sr-only">{ui("vulnintel.detail")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -163,12 +164,10 @@ function CveListBody({
 }
 
 /** 空列表的话：库是空的（还没全量加载过）与「筛选没命中」是两回事，话说得不一样。 */
-function emptyText(libraryTotal: number | null | undefined, activeFilters: number): string {
-  if (libraryTotal === 0 && activeFilters === 0) {
-    return "库还是空的。打开上面状态卡的「同步」后约 20 秒开始首次全量加载（没有 NVD key 大约 40 分钟），进度看那张卡。";
-  }
-  if (activeFilters > 0) return "没有符合条件的 CVE。换个关键词，或点「清空筛选」。";
-  return "库里没有条目。";
+function emptyText(libraryTotal: number | null | undefined, activeFilters: number, ui: ReturnType<typeof useUITranslation>["ui"]): string {
+  if (libraryTotal === 0 && activeFilters === 0) return ui("vulnintel.emptyLibrary");
+  if (activeFilters > 0) return ui("vulnintel.emptyFiltered");
+  return ui("vulnintel.empty");
 }
 
 /**
@@ -176,6 +175,7 @@ function emptyText(libraryTotal: number | null | undefined, activeFilters: numbe
  * 点一行打开详情抽屉。描述、产品名、参考链接都是外部数据，一律当纯文本显示。
  */
 export default function VulnIntelPage() {
+  const { ui, i18n } = useUITranslation();
   const list = useVulnIntelList();
   const { filters, cves, total, loading, error } = list;
   const statusState = useVulnIntelStatus();
@@ -199,32 +199,24 @@ export default function VulnIntelPage() {
   }, [libraryTotal]);
 
   const tiles = [
-    { label: "库内 CVE", value: libraryTotal },
-    { label: "其中在野利用（KEV）", value: status === null ? undefined : status.counts.kev },
-    { label: "EPSS 评分条数", value: status === null ? undefined : status.counts.epss_rows },
+    { label: ui("vulnintel.total"), value: libraryTotal },
+    { label: ui("vulnintel.kevCount"), value: status === null ? undefined : status.counts.kev },
+    { label: ui("vulnintel.epssCount"), value: status === null ? undefined : status.counts.epss_rows },
   ];
 
   return (
     <div className="flex flex-1 flex-col gap-4">
       <div>
         <h1 className="flex items-center gap-2 font-semibold text-xl tracking-tight">
-          漏洞情报{status ? <Badge variant="secondary">{status.counts.total}</Badge> : null}
+          {ui("vulnintel.title")}{status ? <Badge variant="secondary">{status.counts.total}</Badge> : null}
         </h1>
-        <p className="text-muted-foreground text-sm">
-          离线漏洞库：NVD 的 CVE、CISA 的已知在野利用目录（KEV）、EPSS 的利用概率评分。按产品、CVE
-          编号、关键词检索，点一行看描述、受影响版本与参考链接。命中不等于目标有漏洞，版本范围要自己对； 缺省顺序（KEV →
-          CVSS → EPSS）只是「先看哪个」。Agent 的检索工具（search_cve）查的是同一份库， search_poc
-          的结果会标出在野利用的条目。
-        </p>
+        <p className="text-muted-foreground text-sm">{ui("vulnintel.description")}</p>
         {/* NVD 的使用条款要求用它的 API 的产品在应用里醒目地写上这句（nvd.nist.gov/developers/start-here）。 */}
-        <p className="text-muted-foreground text-xs">
-          本产品使用 NVD API 的数据，但未经 NVD 认可或认证。 This product uses the NVD API but is not endorsed or
-          certified by the NVD.
-        </p>
+        <p className="text-muted-foreground text-xs">{ui("vulnintel.nvdNotice")}</p>
         {status ? (
           <p className="mt-1 text-muted-foreground text-xs">
-            检索索引：{pocSearchIndexText(status.counts.search_index)}
-            {status.counts.search_index === "trigram" ? "" : "（三元组索引没装上：检索结果相同，库大的时候会慢）"}
+            {ui("poc.searchIndex", { index: ui(status.counts.search_index === "trigram" ? "poc.indexTrigram" : "poc.indexScan") })}
+            {status.counts.search_index === "trigram" ? "" : ui("vulnintel.indexFallback")}
           </p>
         ) : null}
       </div>
@@ -234,7 +226,7 @@ export default function VulnIntelPage() {
           <Card key={item.label} className="py-0">
             <CardContent className="px-3.5 py-3">
               <div className="font-semibold text-lg tabular-nums leading-none">
-                {item.value === undefined ? "—" : item.value.toLocaleString("zh-CN")}
+                {item.value === undefined ? "—" : item.value.toLocaleString(i18n.resolvedLanguage)}
               </div>
               <div className="mt-1 text-[11px] text-muted-foreground">{item.label}</div>
             </CardContent>
@@ -250,17 +242,17 @@ export default function VulnIntelPage() {
           <Input
             value={filters.q}
             onChange={(event) => list.setFilter("q", event.target.value)}
-            placeholder="关键词：CVE 编号 / 描述 / CWE…"
+            placeholder={ui("vulnintel.searchPlaceholder")}
             className="h-8 pl-8"
-            aria-label="检索 CVE"
+            aria-label={ui("vulnintel.searchLabel")}
           />
         </div>
         <Input
           value={filters.product}
           onChange={(event) => list.setFilter("product", event.target.value)}
-          placeholder="产品：tomcat…"
+          placeholder={ui("vulnintel.productPlaceholder")}
           className="h-8 w-44"
-          aria-label="产品"
+          aria-label={ui("vulnintel.product")}
         />
         <div className="flex items-center gap-2">
           <Switch
@@ -269,18 +261,18 @@ export default function VulnIntelPage() {
             onCheckedChange={(value) => list.setFilter("kevOnly", value)}
           />
           <Label htmlFor="vulnintel-kev-only" className="text-sm">
-            只看在野利用
+            {ui("vulnintel.kevOnly")}
           </Label>
         </div>
         <Select
           value={filters.minCvss || ALL}
           onValueChange={(value) => list.setFilter("minCvss", value === ALL ? "" : value)}
         >
-          <SelectTrigger size="sm" className="w-32" aria-label="CVSS 下限">
+          <SelectTrigger size="sm" className="w-32" aria-label={ui("vulnintel.minCvss")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={ALL}>全部 CVSS</SelectItem>
+            <SelectItem value={ALL}>{ui("vulnintel.allCvss")}</SelectItem>
             {VULNINTEL_CVSS_STEPS.map((step) => (
               <SelectItem key={step} value={step}>
                 CVSS ≥ {step}
@@ -292,14 +284,14 @@ export default function VulnIntelPage() {
           value={filters.days || ALL}
           onValueChange={(value) => list.setFilter("days", value === ALL ? "" : value)}
         >
-          <SelectTrigger size="sm" className="w-32" aria-label="披露时间">
+          <SelectTrigger size="sm" className="w-32" aria-label={ui("vulnintel.publishedAt")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={ALL}>全部时间</SelectItem>
+            <SelectItem value={ALL}>{ui("vulnintel.allDates")}</SelectItem>
             {VULNINTEL_DAYS_STEPS.map((days) => (
               <SelectItem key={days} value={days}>
-                最近 {days} 天
+                {ui("vulnintel.recentDays", { count: Number(days) })}
               </SelectItem>
             ))}
           </SelectContent>
@@ -308,13 +300,13 @@ export default function VulnIntelPage() {
           value={filters.sort}
           onValueChange={(value) => list.setFilter("sort", value as VulnIntelFilterForm["sort"])}
         >
-          <SelectTrigger size="sm" className="w-56" aria-label="排序">
+          <SelectTrigger size="sm" className="w-56" aria-label={ui("vulnintel.sort")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             {VULNINTEL_SORTS.map((sort) => (
               <SelectItem key={sort} value={sort}>
-                {VULNINTEL_SORT_LABEL[sort]}
+                {ui(sort === "priority" ? "vulnintel.sortPriority" : "vulnintel.sortNewest")}
               </SelectItem>
             ))}
           </SelectContent>
@@ -322,7 +314,7 @@ export default function VulnIntelPage() {
         {list.activeFilters > 0 ? (
           <Button size="sm" variant="ghost" onClick={list.clearFilters}>
             <XIcon data-icon="inline-start" />
-            清空筛选
+            {ui("vulnintel.clearFilters")}
           </Button>
         ) : null}
       </div>
@@ -332,7 +324,7 @@ export default function VulnIntelPage() {
           loading={loading}
           error={error}
           cves={cves}
-          emptyText={emptyText(libraryTotal, list.activeFilters)}
+          emptyText={emptyText(libraryTotal, list.activeFilters, ui)}
           onRetry={list.reload}
           onOpen={setSelected}
         />
