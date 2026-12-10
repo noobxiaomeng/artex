@@ -126,7 +126,8 @@ func TestAddPocStoresItAsConversationSourceAndUnverified(t *testing.T) {
 	}
 }
 
-// 档位决定 add_poc 能写哪些类别：通用 / SRC 档写不了利用类，提示模型别为了存进去改类别。
+// 档位决定 add_poc 能写哪些类别：SRC 档写不了利用类，提示模型别为了存进去改类别
+// （通用档 2026-12-10 起放开，与红队档一样能写）。
 func TestAddPocRejectsCategoriesTheProfileCannotSee(t *testing.T) {
 	exploitArgs := `{"name":"n","content":"x","category":"exploit"}`
 	unconfigured := taskprofile.WithRuntime(context.Background(), &taskprofile.Runtime{Key: "general"})
@@ -137,7 +138,7 @@ func TestAddPocRejectsCategoriesTheProfileCannotSee(t *testing.T) {
 	}{
 		{name: "没挂档位：可以存", ctx: context.Background(), ok: true},
 		{name: "档位没配置类别（3.3 之前的快照）：可以存", ctx: unconfigured, ok: true},
-		{name: "通用档：利用类存不进去", ctx: pocProfileCtx(t, "general"), ok: false},
+		{name: "通用档：利用类可以存（2026-12-10 放开）", ctx: pocProfileCtx(t, "general"), ok: true},
 		{name: "SRC 档：利用类存不进去", ctx: pocProfileCtx(t, "src"), ok: false},
 		{name: "红队档：利用类可以存", ctx: pocProfileCtx(t, "redteam"), ok: true},
 	}

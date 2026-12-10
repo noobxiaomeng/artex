@@ -260,8 +260,8 @@ func TestSearchPocPassesFiltersAndOnlyAsksForEnabled(t *testing.T) {
 	}
 }
 
-// 档位决定 search_poc 向库里要哪些类别：通用 / SRC 档根本不向库里要利用类（不是查回来再滤掉），
-// 未分类的各档都要；没挂档位、或档位没配置类别（3.3 之前的快照）时不限。
+// 档位决定 search_poc 向库里要哪些类别：SRC 档根本不向库里要利用类（不是查回来再滤掉），
+// 通用 / 红队档要（通用档 2026-12-10 起放开）；未分类的各档都要；没挂档位、或档位没配置类别（3.3 之前的快照）时不限。
 func TestSearchPocOnlyAsksForProfileVisibleCategories(t *testing.T) {
 	unconfigured := taskprofile.WithRuntime(context.Background(), &taskprofile.Runtime{Key: "general"})
 	tests := []struct {
@@ -271,7 +271,7 @@ func TestSearchPocOnlyAsksForProfileVisibleCategories(t *testing.T) {
 	}{
 		{name: "没挂档位：不限", ctx: context.Background(), want: nil},
 		{name: "档位没配置类别（3.3 之前的快照）：不限", ctx: unconfigured, want: nil},
-		{name: "通用档", ctx: pocProfileCtx(t, "general"), want: []string{"", "recon", "verify"}},
+		{name: "通用档（利用类也可见）", ctx: pocProfileCtx(t, "general"), want: []string{"", "recon", "verify", "exploit"}},
 		{name: "SRC 档", ctx: pocProfileCtx(t, "src"), want: []string{"", "recon", "verify"}},
 		{name: "红队档", ctx: pocProfileCtx(t, "redteam"), want: []string{"", "recon", "verify", "exploit"}},
 	}
@@ -516,7 +516,8 @@ func TestSearchPocByID(t *testing.T) {
 		exploit := pocTestEntry(10, "利用类的正文")
 		exploit.Category, exploit.Name, exploit.Product = poc.CategoryExploit, "独有的名称标记", "独有产品标记"
 		tool := buildPocTool(&fakePocReader{entries: []*poc.Entry{exploit}})
-		out, res, text := callPocToolCtx(t, pocProfileCtx(t, "general"), tool, `{"id":10}`)
+		// SRC 档看不到利用类（通用档 2026-12-10 起看得到）。
+		out, res, text := callPocToolCtx(t, pocProfileCtx(t, "src"), tool, `{"id":10}`)
 		if res.IsError {
 			t.Fatalf("报错：%s", text)
 		}
@@ -529,10 +530,12 @@ func TestSearchPocByID(t *testing.T) {
 				t.Errorf("本档位看不到的条目把 %q 漏给了模型：%s", leak, text)
 			}
 		}
-		// 红队档看得到利用类：同一条按编号取得到全文。
-		out, _, _ = callPocToolCtx(t, pocProfileCtx(t, "redteam"), tool, `{"id":10}`)
-		if !out.Found || len(out.Items) != 1 || out.Items[0].Content != "利用类的正文" {
-			t.Errorf("红队档应能按编号取到利用类，实际 %+v", out)
+		// 通用档与红队档看得到利用类：同一条按编号取得到全文。
+		for _, key := range []string{"general", "redteam"} {
+			out, _, _ = callPocToolCtx(t, pocProfileCtx(t, key), tool, `{"id":10}`)
+			if !out.Found || len(out.Items) != 1 || out.Items[0].Content != "利用类的正文" {
+				t.Errorf("%s 档应能按编号取到利用类，实际 %+v", key, out)
+			}
 		}
 	})
 	t.Run("既停用、又是本档位看不到的类别：按看不到处理，不拿它的名称当建议查询词", func(t *testing.T) {
@@ -612,31 +615,37 @@ func TestSearchPocToolAgainstDatabase(t *testing.T) {
 		t.Errorf("零命中：实际 %+v", out)
 	}
 
-	// 档位可见性走真库：利用类只有红队档检索得到、按编号取得到；上面几条没选类别（未分类），各档都检索得到。
+	// 档位可见性走真库：利用类只有 SRC 档检索不到、按编号取不到（通用档 2026-12-10 起放开）；
+	// 上面几条没选类别（未分类），各档都检索得到。
 	exploit, err := f.d.CreatePoc(ctx, poc.Input{
 		Name: "Zzz 利用类条目", Content: "zzz exploit body", Severity: "critical", Category: poc.CategoryExploit,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	general, redteam := pocProfileCtx(t, "general"), pocProfileCtx(t, "redteam")
-	out, res, text = callPocToolCtx(t, general, tool, `{"query":"zzz"}`)
+	src, redteam := pocProfileCtx(t, "src"), pocProfileCtx(t, "redteam")
+	out, res, text = callPocToolCtx(t, src, tool, `{"query":"zzz"}`)
 	if res.IsError {
 		t.Fatalf("报错：%s", text)
 	}
 	if out.Found || out.Total != 0 {
-		t.Errorf("通用档不该检索到利用类：found=%v total=%d", out.Found, out.Total)
+		t.Errorf("SRC 档不该检索到利用类：found=%v total=%d", out.Found, out.Total)
 	}
 	byID := fmt.Sprintf(`{"id":%d}`, exploit.ID)
-	if out, _, _ = callPocToolCtx(t, general, tool, byID); out.Found || out.Hint != agent.PocHiddenHint() {
-		t.Errorf("通用档不该按编号取到利用类，实际 %+v", out)
+	if out, _, _ = callPocToolCtx(t, src, tool, byID); out.Found || out.Hint != agent.PocHiddenHint() {
+		t.Errorf("SRC 档不该按编号取到利用类，实际 %+v", out)
 	}
-	if out, _, _ = callPocToolCtx(t, general, tool, `{"query":"log4j"}`); !out.Found || out.Total != 2 {
-		t.Errorf("通用档应仍能检索到两条未分类的 log4j 条目：found=%v total=%d", out.Found, out.Total)
+	if out, _, _ = callPocToolCtx(t, src, tool, `{"query":"log4j"}`); !out.Found || out.Total != 2 {
+		t.Errorf("SRC 档应仍能检索到两条未分类的 log4j 条目：found=%v total=%d", out.Found, out.Total)
 	}
-	if out, _, _ = callPocToolCtx(t, redteam, tool, `{"query":"zzz"}`); !out.Found || out.Count != 1 ||
-		out.Items[0].ID != exploit.ID {
-		t.Errorf("红队档应能检索到利用类，实际 %+v", out)
+	for _, c := range []struct {
+		key string
+		ctx context.Context
+	}{{"general", pocProfileCtx(t, "general")}, {"redteam", redteam}} {
+		if out, _, _ = callPocToolCtx(t, c.ctx, tool, `{"query":"zzz"}`); !out.Found || out.Count != 1 ||
+			out.Items[0].ID != exploit.ID {
+			t.Errorf("%s 档应能检索到利用类，实际 %+v", c.key, out)
+		}
 	}
 }
 

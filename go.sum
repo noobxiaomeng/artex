@@ -58,6 +58,8 @@ github.com/microcosm-cc/bluemonday v1.0.27/go.mod h1:jFi9vgW+H7c3V0lb6nR74Ib/DIB
 github.com/miekg/dns v1.1.72 h1:vhmr+TF2A3tuoGNkLDFK9zi36F2LS+hKTRW0Uf8kbzI=
 github.com/miekg/dns v1.1.72/go.mod h1:+EuEPhdHOsfk6Wk5TT2CzssZdqkmFhf8r+aVyDEToIs=
 github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=
+github.com/noobxiaomeng/artex-norma-custom v0.4.3-artex.2 h1:a1B1d/x1hI757CvniEy55RNtuOJapuS0255FjN7kDJ4=
+github.com/noobxiaomeng/artex-norma-custom v0.4.3-artex.2/go.mod h1:m9GZIMrcSL/2TrgyB0Fn2zU+i45ssvguDyp+NEqJNDo=
 github.com/ncruces/go-strftime v1.0.0/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
 github.com/noobxiaomeng/artex-norma-custom v0.4.3-artex.2 h1:a1B1d/x1hI757CvniEy55RNtuOJapuS0255FjN7kDJ4=
 github.com/noobxiaomeng/artex-norma-custom v0.4.3-artex.2/go.mod h1:m9GZIMrcSL/2TrgyB0Fn2zU+i45ssvguDyp+NEqJNDo=

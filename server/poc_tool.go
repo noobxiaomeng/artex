@@ -47,7 +47,7 @@ func pocToolDefaultAgents() []string {
 }
 
 const pocToolDescription = "检索本地 PoC 库：管理员导入与整理的验证素材（nuclei / afrog / xray 模板、请求报文、脚本、复现笔记）。" +
-	"只返回启用中、且当前档位可见类别的条目（通用 / SRC 档看不到利用类）。" +
+	"只返回启用中、且当前档位可见类别的条目（SRC 档看不到利用类）。" +
 	"\n参数：query 是自由检索词（产品 / 组件 / 版本、CVE、漏洞类型、标签、中文描述；多个词用空格分隔，全部要命中），" +
 	"cve / product / vuln_type / severity / tag 是单独的过滤项；已知编号时用 id 直接取那一条的全文（忽略其它条件）。" +
 	"\n返回：found=false 表示本地没有命中；found=true 时 items 里每条带正文 content，默认可能被截断" +

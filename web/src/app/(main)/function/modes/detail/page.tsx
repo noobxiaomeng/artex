@@ -270,6 +270,12 @@ function ModeDetailInner() {
                   <ZapIcon className="size-3.5 text-amber-500" />
                   {ui(mode.seed_first_intent ? "mode.seedEnabled" : "mode.seedDisabled")}
                 </span>
+                {mode.automation?.coverage === false ? (
+                  <span className="mt-0.5 flex items-center gap-1.5 text-muted-foreground">{ui("mode.noCoverage")}</span>
+                ) : null}
+                {mode.automation?.auto_review === false ? (
+                  <span className="mt-0.5 flex items-center gap-1.5 text-muted-foreground">{ui("mode.noAutoReview")}</span>
+                ) : null}
               </div>
             </div>
           </div>

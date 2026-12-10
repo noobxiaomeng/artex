@@ -27,7 +27,8 @@ func TestLoadBuiltinModes(t *testing.T) {
 		"src": {5, 10, 3}, "crowdtest": {4, 7, 3}, "code-audit": {6, 7, 1}, "greybox": {4, 4, 1},
 		"redteam": {5, 5, 2}, "ctf": {3, 3, 0}, "compliance": {4, 4, 0},
 	}
-	profiles := map[string]string{"src": "src", "redteam": "redteam", "ctf": "redteam"}
+	// 档位不是通用的模式写在这里；CTF 竞赛 2026-12-10 起绑通用档（老大定：能力边界全开）。
+	profiles := map[string]string{"src": "src", "redteam": "redteam"}
 	for _, m := range set.List() {
 		gates := 0
 		for _, st := range m.Stages {
@@ -58,6 +59,65 @@ func TestLoadBuiltinModes(t *testing.T) {
 	if set.Meta().Boxes["hybrid"] != "白加黑" || BoxLabel("white") != "白盒" || ExposureLabel("aggressive") != "激进" ||
 		CategoryLabel("lab") != "靶场竞赛" || BoxLabel("other") != "other" {
 		t.Fatalf("中文名：%+v", set.Meta())
+	}
+}
+
+// TestAutomationDefaultsOn automation 段不写就是全开：除了 CTF 竞赛，别的模式都照旧算资产覆盖度、
+// 自动派生会话；没挂模式的任务（nil）也一样。
+func TestAutomationDefaultsOn(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range set.List() {
+		if m.Key == "ctf" {
+			continue
+		}
+		if !m.CoverageDefault() || !m.AutoReviewEnabled() {
+			t.Errorf("%s 没写 automation，覆盖度与自动派生会话都应是开的：%+v", m.Key, m.Automation)
+		}
+	}
+	var none *Mode
+	if !none.CoverageDefault() || !none.AutoReviewEnabled() {
+		t.Error("没挂模式的任务：覆盖度与自动派生会话都应是开的")
+	}
+}
+
+// TestCTFModeIsUnlockedAndHandsOff CTF 竞赛模式绑通用档，并且关掉平台的自动化动作：不算资产覆盖度、
+// 不自动派生会话（2026-12-10 老大定，任务 #30 复盘 R1 / R9——此前绑的是红队档，一次 benchmark 里
+// 复测与报告会话占掉不少席位）。
+func TestCTFModeIsUnlockedAndHandsOff(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctf, ok := set.Get("ctf")
+	if !ok {
+		t.Fatal("没有 CTF 竞赛模式")
+	}
+	if ctf.Profile != "general" {
+		t.Errorf("CTF 竞赛的默认档位：%q，want general", ctf.Profile)
+	}
+	if ctf.CoverageDefault() {
+		t.Error("CTF 竞赛建任务默认不算资产覆盖度")
+	}
+	if ctf.AutoReviewEnabled() {
+		t.Error("CTF 竞赛不该自动派生会话")
+	}
+}
+
+// automation 的每一项都可以单独写：只关覆盖度的模式照旧自动派生会话。
+func TestAutomationParsesEachOption(t *testing.T) {
+	set, err := loadText(t, map[string]string{"modes/t.yaml": validMode + "automation:\n  coverage: false\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := set.Get("t")
+	if m.Automation.Coverage == nil || *m.Automation.Coverage {
+		t.Fatalf("coverage: false 没读出来：%+v", m.Automation)
+	}
+	if m.Automation.AutoReview != nil || !m.AutoReviewEnabled() {
+		t.Fatalf("没写 auto_review 就该是开：%+v", m.Automation)
 	}
 }
 

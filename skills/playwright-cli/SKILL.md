@@ -15,6 +15,20 @@ triggers:
 
 # Browser Automation with playwright-cli
 
+## How a session lives on this platform (read first)
+
+Every process a command starts is ended when that command returns — the daemon behind `open` included. A browser
+session therefore lives only inside **one** command: chain the steps with `&&` and end with `close`.
+
+```bash
+playwright-cli open https://example.com/ && playwright-cli eval "document.title" && playwright-cli screenshot && playwright-cli close
+```
+
+- Steps that need an earlier step's output (element refs from a snapshot) go into one `run-code` call instead of
+  several commands.
+- For work that needs a session across several calls, use the `browser` MCP tools.
+- `run_in_background` does not help: the daemon is still a process the command left behind.
+
 ## Quick start
 
 ```bash

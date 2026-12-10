@@ -75,6 +75,19 @@ type Mode struct {
 	ExecutionNotes []Note      `yaml:"execution_notes" json:"execution_notes"`
 	Stages         []Stage     `yaml:"stages" json:"stages"`
 	Evolutions     []Evolution `yaml:"evolutions" json:"evolutions"`
+	// Automation 是模式对平台自动化动作的取舍（覆盖度、自动派生会话）；不写 = 全开。
+	Automation Automation `yaml:"automation" json:"automation"`
+}
+
+// Automation 是模式对平台自动化动作的取舍。整段不写、或某一项不写，都等于全开——已有的模式一个字不用改。
+// 模式管「怎么打」，这里管「平台替人做哪些后续动作」；硬约束仍然归档位（taskprofile）。
+type Automation struct {
+	// Coverage 是建任务时「资产覆盖度」开关的默认值。竞赛类任务看的是解出多少题，不是资产覆盖率：
+	// 关掉后不算覆盖度，也就不催覆盖（覆盖提醒只对开了这个开关的任务生效）。
+	Coverage *bool `yaml:"coverage" json:"coverage,omitempty"`
+	// AutoReview：任务要不要由平台自动派生会话。关掉后调度器的事件触发器（发现登记后的复测复核、按发现 / 目标
+	// 触发的报告会话、定时整理等，凡是经 startTriggeredRun 的）都不为该任务起跑，水位照旧前移；人工补写报告不受影响。
+	AutoReview *bool `yaml:"auto_review" json:"auto_review,omitempty"`
 }
 
 // Constraint 是模式的一条硬约束。deny 的进任务约束（task_constraints，planner 与 worker 的
@@ -328,6 +341,17 @@ func (m *Mode) Evolution(id string) (Evolution, bool) {
 		}
 	}
 	return Evolution{}, false
+}
+
+// CoverageDefault 是建任务时「资产覆盖度」开关的默认值；模式没表态（或任务没绑模式）就是开。
+func (m *Mode) CoverageDefault() bool {
+	return m == nil || m.Automation.Coverage == nil || *m.Automation.Coverage
+}
+
+// AutoReviewEnabled 报告本模式的任务要不要自动派生会话（复测复核、报告触发器）；
+// 模式没表态（或任务没绑模式）就是要。
+func (m *Mode) AutoReviewEnabled() bool {
+	return m == nil || m.Automation.AutoReview == nil || *m.Automation.AutoReview
 }
 
 // BoxLabel / ExposureLabel / CategoryLabel 是枚举值的中文名；未知值原样返回。

@@ -127,6 +127,30 @@ func (s *Server) ensureConversationSandbox(ctx context.Context, c *db.Conversati
 	return sandbox.WithTarget(ctx, target)
 }
 
+// conversationStartedTasks names the tasks the runs of this conversation were
+// started with: a task-bound run remembered while the process lives, the tasks
+// saved on the conversation row by such a run, or the task its stored sandbox
+// binding resolves to. It does not include the tasks a plain session is merely
+// associated with through the reports, retests and review runs it recorded —
+// those widen traffic visibility and usage accounting, never a restriction.
+func (s *Server) conversationStartedTasks(c *db.Conversation) []int64 {
+	if c == nil || s == nil {
+		return nil
+	}
+	if bound := s.boundRunOf(c.ID); len(bound) > 0 {
+		return bound
+	}
+	if bound := positiveTasks(c.BoundTaskIDs); len(bound) > 0 {
+		return bound
+	}
+	if scope, owner, ok := storedConversationSandbox(c); ok && scope == string(sandbox.ScopeTask) {
+		if taskID, err := strconv.ParseInt(owner, 10, 64); err == nil && taskID > 0 {
+			return []int64{taskID}
+		}
+	}
+	return nil
+}
+
 // conversationBoundTasks names the tasks a follow-up turn of this conversation
 // is bound to, as far as the server can tell: a task-bound run remembered while
 // the process lives, the tasks saved on the conversation row by such a run, the
@@ -138,16 +162,8 @@ func (s *Server) conversationBoundTasks(c *db.Conversation) ([]int64, error) {
 	if c == nil || s == nil || s.m == nil || s.m.pg == nil {
 		return nil, nil
 	}
-	if bound := s.boundRunOf(c.ID); len(bound) > 0 {
-		return bound, nil
-	}
-	if bound := positiveTasks(c.BoundTaskIDs); len(bound) > 0 {
-		return bound, nil
-	}
-	if scope, owner, ok := storedConversationSandbox(c); ok && scope == string(sandbox.ScopeTask) {
-		if taskID, err := strconv.ParseInt(owner, 10, 64); err == nil && taskID > 0 {
-			return []int64{taskID}, nil
-		}
+	if started := s.conversationStartedTasks(c); len(started) > 0 {
+		return started, nil
 	}
 	rows, err := s.m.pg.Query(`SELECT task_id FROM (
 SELECT DISTINCT task_id FROM findings

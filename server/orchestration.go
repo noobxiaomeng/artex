@@ -608,7 +608,9 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // toolUpdateFindingReport writes/overwrites a finding's detailed Markdown report.
 // finding_id is the id report_finding returned ("finding recorded: <id>", the
 // finding node id). The write (SetFindingReportByNodeID) is keyed by node_id and
-// task-agnostic, so this host tool needs no task_id / exploration store.
+// task-agnostic, so this host tool takes no task_id / exploration store; a turn
+// that is bound to tasks may only touch findings of those tasks (see
+// findingBelongsToRun).
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
 		"为已登记的漏洞写入/更新【详细报告】(Markdown 全文,整段覆盖旧内容)。finding_id 传 report_finding 返回的那个 id(\"finding recorded: <id>\" 里的数字)。报告建议包含:漏洞概述、影响与危害、复现步骤、证据/PoC、修复建议。",
@@ -636,7 +638,14 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				if err := s.checkCaseReviewScope(ctx, "update_finding_report", findingCaseRequest{FindingID: json.RawMessage(i64s(fid))}); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if f, err := s.m.pg.GetFinding(fid); err == nil && f != nil && f.TaskID != nil {
+				f, err := s.m.pg.GetFinding(fid)
+				// 这一轮挂在任务上（复测、报告）时，只能改这些任务下的发现——写是按节点号、不分任务的，
+				// 挂在任务上的会话原先能改别的任务的报告。行已经不在、查库出错同样拒，不放行。
+				owned, _ := ownedTasksFrom(ctx)
+				if err = findingBelongsToRun(f, owned, err); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if f.TaskID != nil {
 					if err := s.archiveFindingScreenshots(*f.TaskID, a.Report); err != nil {
 						return actool.Errorf("归档报告截图失败: " + err.Error()), nil
 					}

@@ -4,126 +4,20 @@
 
 AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
-**本仓库是 [RuoJi6/ARTEX](https://github.com/RuoJi6/ARTEX) 的下游强化分支**
+**简体中文**（本仓库以单条提交发布；与原版的完整差异见「系统技术架构」一节的提升与缺口清单）
+
+<p>
+  <a href="https://www.chainreactors.ai" target="_blank" rel="noopener noreferrer">
+    <img src="screenshots/chainreactors.png" alt="ChainReactors" height="45" />
+  </a>
+</p>
 
 </div>
 
 ---
 
-## 关于本仓库
-
-本仓库基于 [RuoJi6/ARTEX](https://github.com/RuoJi6/ARTEX)（原始上游 [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX)）二次开发，遵循 **AGPL-3.0** 许可证，保留原项目的全部版权与署名。相对上游，本分支把重点放在**渗透实战的产出质量**与**模型可执行边界**上，而不是界面功能的数量。
-
-> 若你只是想要原版，请直接使用 [RuoJi6/ARTEX](https://github.com/RuoJi6/ARTEX)。本仓库以单条提交发布，与原版的完整差异见下方「相对原版的提升」与「相对上游的已知缺口」两节。
-
-### 一句话概括差异
-
-> 上游把 ARTEX 做成一个好用的产品；本分支把它做成一个**结论可信、边界可审计**的渗透引擎。
-
-## 相对原版的提升
-
-以下每一项都在代码里有对应实现与测试，不是文档承诺。
-
-### 1. 「档位」体系：一套引擎，三种作战口径
-
-原版只有一套固定的提示词与拦截口径。本分支引入**档位**（`taskprofile/`）：建任务时选「通用 / SRC / 红队（内网）」，档位定义由 YAML + 版本号 + 内容哈希钉子构成单一事实源，运行时生效。
-
-| 档位 | 报告口径 | 范围外动作 | 只取证 |
-|---|---|---|---|
-| 通用（默认） | 全部等级登记并出报告 | 只记录 | 启用 |
-| SRC | 低危默认不登记、不出报告 | 拒绝 | 启用 |
-| 红队（内网） | 全等级，利用类 PoC 可见 | 只记录 | 不启用 |
-
-档位同时控制 skill / MCP 的工具可见性——例如 `clown-src` 只在 SRC 档可见。这解决了一个原版没处理的问题：**同一套 Agent 在不同交付口径下该看到什么工具、该拦什么动作，是任务属性而不是全局常量。**
-
-### 1.1 作战模式（7 个模板）落成后端
-
-7 个作战模式（SRC 挖掘、众测冲刺、源码审计、白加黑联动、红队模拟、CTF、合规基线）在 `engagement/modes/*.yaml` 里定义盒型走向、阶段与闸门、演进规则。
-
-需要说明出处：**这 7 个模式的文案与阶段设计取自同生态的另一份二开源（`zym200422/ARTEX`）的前端**，本分支做的是把它们从浏览器的 localStorage 搬成后端单一事实源——建任务时把作战简报注入任务描述、模式约束落库成任务约束、进度按库里的数据现算、SRC 模式的「同一 URL 同时只允许一个 worker」落到领意图的路径上（`server/engagement.go`、`server/engine_engagement.go`、`db/task_engagements.go`）。原版与同事版都只有界面、没有后端落地。
-
-### 2. 「只做中高危」与「只取证、不深入」
-
-- **三件套**（`agent/impact.go`）：`add_intent` 的优先级闸、`report_finding` 的入库门槛（设置项 `min_report_severity`）、`conclude_no_high_impact` 收束工具——把「这一轮只出中高危」变成模型能执行的约束，而不是一句提示词。
-- **只取证规则集**（`intercept/evidence_only.go`，规则类 `evidence_only`）：把「验证到即可、不要深入利用」落成 6 条 deny / allow 层叠的拦截规则，按档位启用。
-
-### 3. 证据与结论的可验证性
-
-- **证据逐字回验**（`agent/evidence_verify.go`）：`report_finding` 时把 evidence 里的锚点逐个到本意图的工具 I/O 与绑定流量原文里找出处，三档 `off / warn / block`（默认 warn）。直接压制「模型编证据」。
-- **发现主线三张表**：`finding_events` / `finding_gate_events` / `finding_submissions` 把一次发现从入库门槛到收录裁决的每一笔都记下来，度量页可查漏斗与拒绝原因。
-- **CVSS 4.0 评分**（`cvss4/`）与**证据脱敏**（`redact/`）。
-- **交付物与报告导出**（`server/delivery.go`、`report/docx_render.go`）：报告按快照现渲染，可下载 Markdown 与 **Word（`.docx`）**——直接拼 OOXML 包，不引第三方 docx 库；另有报告补写接口（`/api/exploration/findings/report-backfill`，按 missing / stale / all 三档回填）。
-- **数据重放**（`server/replay.go`）：粘贴 Burp 原始报文或 curl 命令，解析后发送并留档，凭据字段脱敏、过任务范围闸门。
-
-### 4. 空转止损三层 + 预算网关
-
-原版早期没有空转治理；上游后来加了「无成果止损」（跑满时长后按漏洞数与等级判一次），本分支也有这一项（`server/engine_timeout.go` 的实际运行时长检查点）。在此之上，本分支把它扩成**三层且默认开**：
-
-1. **写回增量空转**：执行者连续无写回就先写回再收手；
-2. **规划者连续空轮**：带硬指令二选一，起跑宽限 5 分钟、收敛 5 轮；
-3. **任务级**：长时间无写回自动收尾（默认 3 小时）。
-
-三层与「无成果止损」互补：「无成果」只在跑满时长时数一次达标漏洞，管不到「先出一个漏洞再空转」和「有产出但方向已跑偏」——那两种由写回口径的空转止损收。
-
-配套**任务 / 意图级预算网关**（token 与调用数限额，80% 提醒、100% 结算）。
-
-### 5. 本地 PoC 库 + 离线漏洞情报
-
-- **PoC 库**（`poc/` + `server/pocs.go`）：nuclei 官方模板导入、按产品/标签/描述推断漏洞类型、检索按相关性排（产品名精确匹配 → 已验证 → 严重度 → 带 CVE → 验证类）、`search_poc` 只读工具、`add_poc` 对话入库**过审批**防提示注入灌毒素材。
-- **漏洞情报离线库**（`vulnintel/`）：独立 schema（全量 NVD CVE + CISA KEV + EPSS），本地定时增量同步，首次全量约半小时、断点续跑；`search_cve` 工具、`report_finding` 的 `cve` 参数、PoC 与发现页的「在野利用」标记、新进高危 CVE 与任务资产对得上时的规划者提醒。**原版没有这一块。**
-
-### 6. 安全边界
-
-| 机制 | 落点 | 作用 |
-|---|---|---|
-| 内置拦截规则 v12 | `db/intercept_defaults_v4…v12` | 含「本机凭据裸读」「破坏 ARTEX 自身」等宿主自保规则，按解析出来的**路径**判而非字符串 |
-| L3 语义判官 | `intercept/closed_judge.go` | 闭式问句——模型只答 8 个固定问题、裁决在代码、失败转人工 |
-| 执行者 shell 白名单环境 | `agent/shellenv.go` | 模型发起的子进程从白名单出发，名字像密钥的变量硬线不进 shell |
-| 执行者沙箱 | `agent/execsandbox.go` | Linux 下 bubblewrap，只读文件系统，可写只有任务目录、`/tmp`、执行者家目录 |
-| 流量按任务隔离 | `traffic/task_scope.go`、`server/traffic_task_scope.go` | 模型的流量读取只限本轮运行绑定的任务（含人工追问轮），归属读不出时拒读；LLM 代理凭据全程打码 |
-| 工具子进程资源上限 | `internal/toolguard/`、SDK `tool/resguard` | 超时与内存上限，超限击杀并向模型报告；容器层 compose 限额 |
-| 装配自检 | 70+ 项 | 含「专职 agent 必须登记」这类结构性检查 |
-
-### 7. 工程与运维
-
-- **测试**：全包闸门 + 前端单测；`intercept` 的 Linux 专属用例在 Windows 上按设计不启用。
-- **部署**：Linux amd64/arm64 交叉编译、`install.sh` 首装与升级、冒烟与演练脚本。
-- **档位迁移**：`scripts/task-profile-refresh` 离线刷新存量任务的档位快照。
-
-### 8. 相对上游的已知缺口
-
-诚实地列出本分支尚未合并的上游能力（原版有、本分支暂时没有）。12-09 的一次上游合并已补上一批（标注）：
-
-| 上游能力 | 上游版本 | 说明 |
-|---|---|---|
-| 一键备份与迁移 | v0.3.31 | ✅ 已随 12-09 合并补齐（任务归档打包） |
-| MCP 服务端 `/mcp` | v0.3.30 | 外部智能体接入；本分支只有 MCP **客户端** |
-| 任务续跑编排（`resume_task` 等） | v0.3.32 | ✅ 已随 12-09 合并补齐（提示词目录与恢复编排） |
-| 原生 Gemini 协议 | v0.3.31 | ✅ 已随 12-09 合并补齐（provider 可选 gemini） |
-| Worker 并发热更新 | v0.3.31 | 本分支的 `worker_count` 只能在建任务时定 |
-| 发现手工备注与编辑 | v0.3.32 | ✅ 已随 12-09 合并补齐（`findings.remark`） |
-| 任务只读文件浏览 | v0.3.29 | 本分支有全局 workspace，缺「按任务」入口与目录 ZIP |
-| 容器与工具资源上限 | v0.3.32 | ✅ 已补齐并超出（compose 限额 + 工具子进程内存/超时守卫） |
-| 拦截审批轻量轮询 | v0.3.32 | 待审列表仍是全量拉取 + 全表计数 |
-| 英文界面 i18n | v0.3.28 | 本分支覆盖了一部分，未宣称完整 |
-
-### 9. 本分支已知的自身问题
-
-与上游无关、但自己知道的三处（不隐瞒）：
-
-| 问题 | 落点 | 影响 |
-|---|---|---|
-| 出站探测写死产品 UA | `server/egress_probe.go` 的 `artex-egress-probe/1.0` | 与本项目「出站 UA 不携带产品标识」的立场冲突；`customtool`/`repeater` 则完全不设 UA |
-| 作战模式阶段不注入 planner | 简报只在建任务时写进描述 | planner 每轮看不到「当前在第几阶段、闸门过没过」，阶段推进靠人工确认 |
-| 报告补写缺界面入口 | `/api/exploration/findings/report-backfill` 后端完整，前端未接 | 功能在、按钮没做 |
-
----
-
-## 致谢
-
-致谢米斯特安全团队。
-
-作战模式的 7 个模板文案与阶段设计来自同生态的另一份二开源 [zym200422/ARTEX](https://github.com/zym200422/ARTEX)，特此致谢。
+> **链式反应「开源守护计划」**：免费为开源基础设施项目提供价值 3 万元/月的 CYBER AI 安全检测额度（赠送 3 个月），并由专业团队协助修复，零门槛服务开源社区。
+> 链接：[chainreactors.ai/guardian](https://www.chainreactors.ai/guardian/)
 
 ## 截图预览
 
@@ -219,31 +113,44 @@ Demo 只运行 `web/` 前端，构建时启用 `NEXT_PUBLIC_MOCK=1`，不需要 
 ### 方式一：一键安装脚本（推荐）
 
 ```bash
-git clone https://github.com/noobxiaomeng/artex.git
-cd artex
+git clone https://github.com/RuoJi6/ARTEX.git
+cd ARTEX
 ./install.sh
 ```
 
-脚本会：检测 / 自动安装 Docker → 让你选 **① 全部 Docker** 或 **② 本地编译运行**：
+脚本提供 Docker 部署与本地编译两种方式：
 
-- **① 全部 Docker**：填一个 Postgres 密码（可回车随机）→ 自动写 `.env` → `docker compose up -d`。
+- **① Docker 部署（推荐）**：对应 `docker-compose.yml`，包含 `postgres` + `docker-socket-proxy` + `artex` + `artex-gateway`（TUN/netstack 透明网关）+ 动态拉起的 `artex-sandbox` 非 root 沙箱容器。脚本会自动填写 `ARTEX_HOST_DATA_DIR`、`ARTEX_GATEWAY_TOKEN` 与随机 `POSTGRES_PASSWORD`。
 - **② 本地运行**：选数据库（连已有 / 用 Docker 起一个）→ 生成 `config.json` → `go` 编译内嵌单二进制 → 启动。
+
+也支持非交互参数直接安装：
+```bash
+./install.sh --docker --yes
+```
 
 装好后打开 **http://localhost:8787**（首次进入 `/setup` 设置管理员密码）。
 
 ### 方式二：Docker Compose（手动）
 
 ```bash
-git clone https://github.com/noobxiaomeng/artex.git
-cd artex
-cp .env.example .env          # 填 POSTGRES_PASSWORD、可选 ANTHROPIC_API_KEY
-docker compose up -d          # 拉取 ruoji6/artex 镜像 + postgres
+git clone https://github.com/RuoJi6/ARTEX.git
+cd ARTEX
+cp .env.example .env          # 填 POSTGRES_PASSWORD、ARTEX_HOST_DATA_DIR、ARTEX_GATEWAY_TOKEN
+docker compose up -d          # 启动 postgres + docker-socket-proxy + artex + artex-gateway
 # → http://localhost:8787
 ```
 
-镜像已含常用工具（ripgrep/curl/vim/npm/nmap…）；`./skills` 与 `./data` 以绑定挂载持久化。
+镜像均支持 `linux/amd64` 与 `linux/arm64`：`ruoji6/artex:<tag>` + `ruoji6/artex-gateway:<tag>` + `ruoji6/artex-sandbox:<tag>`（默认 `latest`）。
+#### 内存与进程保护
+
+Compose 默认只发布到本机回环地址（127.0.0.1）；如需从其它机器访问，必须显式修改端口绑定，并先启用 Basic Auth，不要把初始化接口直接暴露到局域网或公网。
 
 `.env` 中默认 `ARTEX_IMAGE=ruoji6/artex`，`ARTEX_TAG=latest` 使用最新镜像，也可固定为 `v0.3.17`（完整镜像地址 `ruoji6/artex:v0.3.17`）。镜像支持 `linux/amd64` 和 `linux/arm64`，Docker 会自动选择与宿主机匹配的架构，ARM64 Kali 无需自行编译。初次部署请修改 `POSTGRES_PASSWORD`；运行服务无需配置 Docker Hub 发布 Token。
+
+- **Compose 容器**：`artex` 默认最多使用 **4 GiB 内存、512 个进程/线程**，并禁用容器 swap；PostgreSQL 不受这两个上限限制。通过 `.env` 的 `ARTEX_MEMORY_LIMIT`、`ARTEX_PIDS_LIMIT` 调整。小内存 VPS 应调低内存上限，给宿主机、数据库和其他服务留出余量。更新 Compose 或 `.env` 后，运行 `docker compose up -d artex` 重建容器；只热更新程序不会改变容器限制。
+- **单条工具命令**：前台/后台 Bash 和自定义命令、Python 脚本默认使用 **2048 MiB** 内存和 **120 秒**超时。显式 `timeout_ms` 最多为 600 秒（如果运营者将默认值调得更长，则以该默认值为上限）。用 `ARTEX_TOOL_MEMORY_LIMIT_MB`、`ARTEX_TOOL_TIMEOUT_S` 调整；内存上限设为 `0` 时关闭单命令内存保护。超时的前台命令会被终止，不再自动转入后台。内存超限会返回明确错误；显式后台任务可用 `TaskOutput` 查看原因。
+- **执行方式**：可委托的 Linux cgroup v2 使用内核内存上限，启用 PID 控制器时还应用 `ARTEX_TOOL_PIDS_LIMIT`（默认 256，`0` 表示关闭）。默认只在服务自身 cgroup 内创建子组；本地部署可通过 `ARTEX_TOOL_CGROUP_PARENT` 指定由管理员委托且包含服务的父组，容器/服务限制应设在该组或其上层。普通 Docker 中 cgroup 往往不可写，无需加特权：Linux 使用进程树 RSS 加换出内存采样兜底，macOS 使用 RSS 采样。采样不是硬上限，某些尖峰可能只被容器限制挡住；Windows 不支持单命令内存采样。SDK 的 `Monitor` 和交互式 PTY 不应用单命令限制，在 Compose 中仍受容器限制。
+- **查看配置**：启动日志和登录后的 `GET /api/system/metrics` 的 `limits` 字段显示工具限制与执行方式；Linux 对可识别的容器 cgroup 同时报告内存和 PID 上限。
 
 远程 MCP 可在系统设置中选择 `http`（Streamable HTTP）或 `sse`（旧版 SSE）。
 旧版 SSE 服务通常使用 `GET /sse` 建立事件流，再通过服务返回的
@@ -252,10 +159,10 @@ docker compose up -d          # 拉取 ruoji6/artex 镜像 + postgres
 
 ### 方式三：下载预编译二进制（Releases）
 
-到本仓库的 [Releases](https://github.com/noobxiaomeng/artex/releases) 下载对应平台的 zip，解压后得到 `artex` + `start.sh`（Windows 为 `start.bat`）+ `skills/` + `config.example.json`。Linux ARM64（包括 ARM64 Kali）选择 `linux-arm64`，x86_64 选择 `linux-amd64`：
+到本仓库的 [Releases](https://github.com/RuoJi6/ARTEX/releases) 下载对应平台的 zip，解压后得到 `artex` + `start.sh`（Windows 为 `start.bat`）+ `skills/` + `config.example.json`。Linux ARM64（包括 ARM64 Kali）选择 `linux-arm64`，x86_64 选择 `linux-amd64`：
 
 ```bash
-cp config.example.json config.json   # 填好 database 连接
+cp config.example.json config.json   # 复制后按部署环境核对 database 连接（skill_dir 留空即用默认）
 ./start.sh                           # → http://localhost:8787
 ```
 
@@ -267,16 +174,16 @@ cp config.example.json config.json   # 填好 database 连接
 ```bash
 # 1) 前端静态导出
 cd web && npm ci && npm run build:static && cd ..
-# 2) 拷进内嵌目录
-cp -r web/out server/webui/dist
-# 3) 编译（-tags embedui 才内嵌前端）
+# 2) 创建内嵌目录
+mkdir -p server/webui/dist
+# 3) 拷进内嵌目录
+cp -r web/out/. server/webui/dist
+# 4) 编译（-tags embedui 才内嵌前端）
 CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 ./start.sh
 ```
 
 ### 方式五：构建跨平台 Release 压缩包
-
-> **关于 `norma` SDK**：agent 能力由 `norma` SDK 提供。上游 `Autumn-27/norma` 仓库已下线，本仓库通过 `go.mod` 的 `replace` 指向公开镜像 [noobxiaomeng/artex-norma-custom](https://github.com/noobxiaomeng/artex-norma-custom) 的 `v0.4.3-artex.2` 标签——它在 v0.4.3 基础上叠加了本分支需要的补丁（`BashBaseEnv` 基底环境白名单、`ShellWrapHook` 执行者沙箱钩子、工具子进程资源守卫、流式与转录加固）。`go build ./...` 无需任何额外配置即可完成。
 
 `build.sh` 会先构建并嵌入前端，再使用 Go linker 去除调试信息，并将发布文件压缩为 zip。Release 模式默认生成 Linux amd64/arm64、macOS amd64/arm64 和 Windows amd64 的 zip 包：
 
@@ -294,6 +201,18 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 
 ---
 
+## 一键备份与迁移
+
+在 **系统配置 → 系统与账号** 的 **备份与迁移** 卡片中：
+
+- **下载备份**：生成单个 `artex-backup-<时间>.tar.zst`，浏览器直接落盘。导出前需先暂停或等待所有运行中/排队中的任务完成，避免导出期间文件写入导致不一致。内容包括 PostgreSQL 全部业务表（同一快照事务内分片流式导出，表间一致）、数据目录（任务工作区、会话、证据、任务归档包、MITM CA 证书、流量及其 SQLite 索引快照）和 skills 目录。不含系统运行日志（`server_logs`）和 `jwt.key`。
+- **从备份恢复**：在新机器上先正常安装并启动 ARTEX，登录后上传备份文件。服务端先完整解包并按当前数据库结构校验，通过后重启；重启时、在任何组件打开数据之前替换数据：数据库在一个事务内整体替换（失败则原数据不变，恢复包移到 `data/.restore-failed` 供排查），数据目录逐项替换；若文件替换失败，进程会非零退出由守护脚本重试，直到全部替换完成才启动业务引擎。卡片会显示上次恢复的结果。
+- 恢复会**覆盖当前实例的全部数据**并重启停止当前运行中的任务；备份中未结束的任务在恢复后会保持暂停，需手动恢复，不会在新机器上自动继续向目标发起请求。登录密码、Basic Auth、LLM 与其他配置都随数据库迁移，恢复后用原实例的密码登录。
+- 新机器上已存在的同名 skill 保留本机版本（避免旧备份覆盖新版内置 skill），其余 skill 从备份装入。
+- 只能恢复到**相同或更新版本**的 ARTEX；备份含当前版本不认识的表或列时会拒绝恢复。旧路径（如任务归档包的绝对路径）会自动改写到新数据目录。
+- 恢复依赖 `start.sh` / `start.bat`（Docker 下为镜像 ENTRYPOINT）重启程序，与页面一键更新相同。
+- 恢复期间需在数据目录所在磁盘额外预留约一份**未压缩备份包**大小的临时空间（解包后的数据库文本与文件）；若前面有 Nginx 反向代理，请按下方反代示例为 `/api/system/backup/` 放宽 `client_max_body_size` 并关闭 `proxy_request_buffering`。
+
 ## 更新升级
 
 > 升级只换程序、不动数据：Postgres 数据卷 `pgdata`、`./data`（jwt.key / SQLite 等）、`./skills` 都会保留。**数据库迁移无需手动执行**——`artex` 每次启动会幂等重跑 `schema.sql`（含 `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`），即“重启即迁移”。升级前仍建议先备份 `./data` 与数据库。
@@ -302,7 +221,7 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 
 在 **系统配置** 页（侧边栏「系统配置」→ `/system/settings`）的**版本与更新**卡片里，可以直接检查并安装新版本，无需登录服务器。
 
-本仓库构建的程序固定从 `noobxiaomeng/artex` 的最新正式 GitHub Release 检查更新，跳过草稿和预发布版本。旧版官方程序仍指向原作者仓库，因此首次切换必须手动安装本仓库构建的程序；以后发布更高的三段式版本即可通过页面升级。仅推送 main 或 Git 标签但未发布 Release，不会产生可在线安装的新版本。
+本仓库构建的程序固定从 `RuoJi6/ARTEX` 的最新正式 GitHub Release 检查更新，跳过草稿和预发布版本。旧版官方程序仍指向原作者仓库，因此首次切换必须手动安装本仓库构建的程序；以后发布更高的三段式版本即可通过页面升级。仅推送 main 或 Git 标签但未发布 Release，不会产生可在线安装的新版本。
 
 点「更新」后：下载当前平台的发布包 → 比对 Release 的 `SHA256SUMS` → 用 `-h` 冒烟测试新二进制 → 暂存为 `artex.new` → 程序退出，由 `start.sh` / `start.bat` 重新拉起并完成换装。页面会自动等到新版本上线后刷新。
 
@@ -348,7 +267,7 @@ curl --fail http://127.0.0.1:8787/api/health
 docker compose logs --tail=50 artex
 ```
 
-继续使用原部署目录和 Compose 项目名称，确保 `./data`、`./skills` 和 PostgreSQL 数据卷仍指向原数据。迁移后程序从 `noobxiaomeng/artex` 检查在线更新；后续可用页面更新程序或上述命令更新整个镜像。
+继续使用原部署目录和 Compose 项目名称，确保 `./data`、`./skills` 和 PostgreSQL 数据卷仍指向原数据。迁移后程序从 `RuoJi6/ARTEX` 检查在线更新；后续可用页面更新程序或上述命令更新整个镜像。
 
 首次迁移已有 Docker 部署时，将已校验的新 ARM64 ZIP 解压到宿主机，备份原程序，然后只替换已有容器中的 `/app/artex`。例如现有容器名为 `artex-artex-1`：
 
@@ -365,32 +284,42 @@ curl --fail http://127.0.0.1:8787/api/health
 
 这会保留现有数据库、data 和 skills 挂载。登录系统配置页检查更新源与版本。容器内替换的程序仍属于容器可写层，删除或重建容器会丢失替换结果；需要重建时应使用包含本仓库程序的镜像。程序回滚不回退数据库迁移，升级前请备份数据库和 data。
 
-### 方式二：一键更新脚本
+### 方式二：一键升级与回滚脚本（推荐）
 
 ```bash
 cd ARTEX
 ./update.sh
 ```
 
-脚本先可选 `git pull` 拉取最新代码，再让你选 **① Docker 更新** 或 **② 本地编译更新**（与 `install.sh` 对应）：
+脚本会在**每次升级前自动生成回滚快照**（保存在 `.artex-deploy/snapshots/<id>/`，包含 `.env`、当前镜像精确 ID 的本地回滚标签 `artex-rollback/*` 及 PostgreSQL 逻辑备份 `postgres.sql.gz`）：
 
-- **① Docker**：可指定目标镜像 tag（回车沿用 `.env` 的 `ARTEX_TAG`，缺省 `latest`）→ `docker compose pull` → `docker compose up -d`（换新镜像重启即自动迁移）。
-- **② 本地**：重建前端静态产物 → 重新编译 `./artex`（完成后重启进程生效）。
+- **升级 Docker 部署**：
+  ```bash
+  ./update.sh --upgrade                  # 升级到最新镜像
+  ./update.sh --upgrade --tag v0.3.33    # 指定版本升级
+  ```
+  保留原 `pgdata` 数据卷、`./data`、`./skills`，自动补齐 `.env` 中的 `ARTEX_HOST_DATA_DIR` / `ARTEX_GATEWAY_TOKEN`，并安全校准既有 `./data/tasks`、`./data/sessions` 与 `./data/ephemeral` 的非 root 写权限（跳过符号链接）。若新版健康检查未通过，自动回滚回升级前快照。
+- **回滚到历史快照**：
+  ```bash
+  ./update.sh --list-snapshots            # 查看所有可用快照
+  ./update.sh --rollback                  # 回滚到最近一次快照
+  ./update.sh --rollback <SNAP_ID>        # 回滚到指定快照
+  ./update.sh --rollback <SNAP_ID> --restore-db  # 同时用快照中的 postgres.sql.gz 恢复数据库
+  ```
+  > 回滚优先使用本地固定的精确镜像 ID（`artex-rollback/*`），即便 `:latest` 已被覆盖或宿主机离线也能准确恢复。数据库结构前向与后向兼容，常规回滚无需覆盖数据库。
+  > 注意：Docker 下页面内「一键更新 / 回滚」仅作用于 `artex` 主控二进制，不会同步切换 `artex-gateway` 与 `artex-sandbox` 镜像，整套升级与回滚请使用 `./update.sh`。
 
 ### 方式三：Docker Compose（手动）
 
 ```bash
 cd ARTEX
 git pull                       # 更新 compose / 脚本（可选）
-# 指定版本：在 .env 设 ARTEX_TAG=v0.3.17；不设则用 latest
-docker compose pull artex
-docker compose up -d artex     # 换新镜像重启 → 自动迁移 schema
-docker image prune -f          # 清理旧镜像（可选）
+docker compose pull && docker pull "${ARTEX_SANDBOX_IMAGE:-ruoji6/artex-sandbox:latest}"
+docker compose up -d --remove-orphans
 ```
-
 ### 方式四：预编译二进制（Releases）
 
-到 [Releases](https://github.com/noobxiaomeng/artex/releases) 下载新版本 zip，停掉旧进程后覆盖 `artex` 与 `skills/`（保留你的 `config.json` 与 `data/`），重启即可：
+到 [Releases](https://github.com/RuoJi6/ARTEX/releases) 下载新版本 zip，停掉旧进程后覆盖 `artex` 与 `skills/`（保留你的 `config.json` 与 `data/`），重启即可：
 
 ```bash
 cp -r <解压目录>/skills ./ && cp <解压目录>/artex ./
@@ -402,7 +331,8 @@ cp -r <解压目录>/skills ./ && cp <解压目录>/artex ./
 ```bash
 git pull
 cd web && npm ci && npm run build:static && cd ..
-cp -r web/out server/webui/dist
+mkdir -p server/webui/dist
+cp -r web/out/. server/webui/dist
 CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 # 重启 ./start.sh
 ```
@@ -426,6 +356,10 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 **LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」页填写。
 可选：`ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`。
 
+**HTTP User-Agent**：内置 WebFetch（worker / planner / main / chat）、资产 HTTP 自动补全、出口连通性探测、HTTP 自定义工具、请求重放器、GitHub 自更新和可选的 `harvest_static.py` / `spider_mpa.py` 默认从 20 个浏览器 UA 样本中随机抽选，不携带工具名称。Go 每次逻辑请求选择一次，重定向及 WebFetch 的代理失败直连重试复用同一个值；Python 脚本每次运行选择一次，入口、下载与重试保持一致。随机抽选允许重复，不依赖 AI 服务。通过 `ARTEX_HTTP_USER_AGENT` 可指定固定值；留空或非法值使用随机策略。直接运行时导出环境变量并重启服务，Docker 在 `.env` 配置后重建容器。Python 的 `--user-agent VALUE`、自定义工具和重放器中的显式 UA 优先，显式空值仍可省略此头。值去除首尾空格，仅接受可打印 ASCII。记录代理保留已有 UA 及显式省略语义。UA 随机化不代表 TLS、Cookie 或其他浏览器特征同步改变，也不保证无法识别客户端。此设置不影响浏览器、SDK 联网搜索、LLM / MCP / Webhook 服务通信或外部独立工具；本仓库未包含 phpfinger，其 `--user-agent` 需在该工具中单独配置。
+
+完整排查范围、额外发现及未接管的服务通信见 [HTTP 请求标识排查](HTTP_USER_AGENT.md)。
+
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
 
 **常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理）。启动脚本会把参数原样透传给 `artex`。
@@ -436,11 +370,11 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 在 **系统配置 → HTTP Basic Auth** 中填写独立的验证用户名和密码，打开「启用访问验证」并点击「保存访问验证」。默认关闭，保存后立即生效，无需重启；密码至少 8 位、最多 72 字节，用户名不能包含冒号。
 
-开启后，访客先完成浏览器原生账号密码验证，再进入原有 ARTEX 登录页。网页、静态资源和 API 均受保护，`/api/health` 的 GET/HEAD 健康检查同样需要通过 Basic Auth，未认证时返回 `401`；通过后仅返回 `{"ok":true}`，不暴露应用名称或版本。健康检查不额外要求管理员 JWT；外部探针需要配置相同的 Basic Auth 凭据，例如使用 `curl --fail --user '验证用户名' http://127.0.0.1:8787/api/health` 并按提示输入密码。未启用 Basic Auth 时保留原有的无需凭据探活行为。版本号由需要管理员 JWT 的 `/api/version` 提供，启用访问验证后该接口同时受 Basic Auth 保护。未认证请求的 Basic Auth realm 使用通用名称 `Restricted`；通过访问验证仍需登录 ARTEX 才能使用业务 API。公网部署请通过 HTTPS 访问。
+开启后，访客先完成浏览器原生账号密码验证，再进入原有 ARTEX 登录页。网页、静态资源和 API 均受保护（MCP 服务端的 `/mcp` 端点除外：它不经过 Basic Auth，也不能用 Basic 账号密码访问，只认访问令牌，见下文「MCP 服务端」），`/api/health` 的 GET/HEAD 健康检查同样需要通过 Basic Auth，未认证时返回 `401`；通过后仅返回 `{"ok":true}`，不暴露应用名称或版本。健康检查不额外要求管理员 JWT；外部探针需要配置相同的 Basic Auth 凭据，例如使用 `curl --fail --user '验证用户名' http://127.0.0.1:8787/api/health` 并按提示输入密码。未启用 Basic Auth 时保留原有的无需凭据探活行为。版本号由需要管理员 JWT 的 `/api/version` 提供，启用访问验证后该接口同时受 Basic Auth 保护。未认证请求的 Basic Auth realm 使用通用名称 `Restricted`；通过访问验证仍需登录 ARTEX 才能使用业务 API。公网部署请通过 HTTPS 访问。
 
 从仍使用 `/api/health` 读取版本的旧版网页升级到此版本时，旧页面可能无法自动判断升级完成；服务重启后手动刷新页面即可。新版网页的版本显示和升级轮询均使用 `/api/version`。
 
-配置持久化到数据库，密码仅保存 bcrypt 哈希，界面不会回显。保存时密码留空表示不修改；关闭后保留凭据，方便再次开启。独立的 HttpOnly 验证 Cookie 有效期为 12 小时，兼容现有 JWT 和 SSE；保存配置会使其他浏览器的旧验证 Cookie 失效，当前管理员浏览器保持访问。浏览器可能缓存 Basic Auth 凭据，可用新的无痕窗口检查验证弹窗。
+配置持久化到数据库，密码仅保存 bcrypt 哈希，界面不会回显。保存时密码留空表示不修改；关闭后保留凭据，方便再次开启。独立的 HttpOnly 验证 Cookie 有效期为 12 小时，兼容现有 JWT 和 SSE。验证过期时，后台请求会触发当前页面重新验证，保留 ARTEX 登录状态，无需新开标签页；保存配置会使其他浏览器的旧验证 Cookie 失效，当前管理员浏览器保持访问。浏览器可能缓存 Basic Auth 凭据，可用新的无痕窗口检查验证弹窗。
 
 Docker 和内嵌前端二进制直接支持此功能。`next dev` 的认证检查仅向本机回环后端转发凭据（`localhost`、`127.0.0.1` 或 `::1`）；前端与后端应使用同一主机名。远程开发后端未开启验证时仍可使用；开启后请通过内嵌前端访问远程服务，避免跨域验证 Cookie 问题。
 
@@ -452,6 +386,84 @@ SET value = jsonb_set(value::jsonb, '{enabled}', 'false'::jsonb)::text,
     updated_at = now()
 WHERE key = 'auth.http_basic';
 ```
+
+### MCP 服务端（供外部智能体编排任务）
+
+ARTEX 可以作为 MCP 服务端，让外部智能体（个人助手、bot 等）查看任务与漏洞、创建任务、暂停或恢复任务。
+
+注意区分：「系统 → MCP」页面管理的是 ARTEX 自己的 agent **去调用**的外部 MCP；本文说的是 ARTEX **对外提供**的 MCP 端点。
+
+#### 开启与接入
+
+1. 「系统设置 → 系统与账号 → MCP 服务端」打开开关。默认关闭，关闭时 `/mcp` 返回 404。
+2. 在同一处「新建令牌」，选择权限范围。令牌只显示一次。
+3. 在智能体里配置：
+
+| 项 | 值 |
+| --- | --- |
+| 地址 | `https://<你的 ARTEX 地址>/mcp` |
+| 传输 | Streamable HTTP（无状态，只响应 `application/json`，不提供 SSE，不支持 stdio） |
+| 鉴权 | 请求头 `Authorization: Bearer artex_mcp_...` |
+
+```bash
+curl -s https://artex.example.com/mcp \
+  -H 'Authorization: Bearer artex_mcp_xxx' -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+#### 无法使用 HTTP Basic Auth
+
+`/mcp` **不经过** HTTP Basic Auth 验证，也**不接受** Basic 账号密码、ARTEX 登录密码或管理员登录后的 JWT，只认访问令牌。
+
+原因：一个 HTTP 请求只有一个 `Authorization` 头，外部智能体无法同时带上 Basic 凭证和 Bearer 令牌。因此：
+
+- 即使启用了 HTTP Basic Auth，`/mcp` 仍可直接凭访问令牌访问，Basic Auth 不会给它加一层保护。
+- 需要限制谁能连 `/mcp` 的话，请用下文的「来源白名单」，不要依赖 Basic Auth。
+- 公网暴露请使用 HTTPS，令牌是明文放在请求头里的。
+
+#### 来源白名单
+
+在「MCP 服务端」卡片的「来源白名单」里填写允许调用 `/mcp` 的来源地址，每行一个 IP 或 CIDR（如 `203.0.113.7`、`10.0.0.0/8`，支持 IPv6）。留空表示不限制来源。
+
+- 白名单在令牌之前检查：不在名单内的来源即使持有有效令牌也会被拒绝，返回 `403`，响应里带有服务器看到的来源地址，便于排查。
+- 白名单只作用于 `/mcp`，不影响网页和管理 API，填错不会把自己锁在后台之外。
+- **部署在反向代理之后**：此时直连地址永远是代理。需要把代理地址填进「可信代理」，ARTEX 才会改用 `X-Forwarded-For` 里的地址作为来源（从右往左取第一个不属于可信代理的地址）。不填可信代理时该请求头一律忽略，避免调用方伪造来源。代理需要把真实来源追加到该请求头，例如 nginx 的 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`。
+- 卡片里会显示「服务器看到的你当前的来源地址」，可用来确认可信代理是否配置正确。
+
+#### 权限范围与工具
+
+令牌只能看到、调用它的权限范围内的工具。
+
+| 权限范围 | 工具 | 说明 |
+| --- | --- | --- |
+| `read` | `list_tasks` | 列出任务，可按 `company_id`、`category_id`、`status` 筛选 |
+| `read` | `get_task` | 单个任务的状态、运行时长、目标完成数、漏洞数；用它轮询进度 |
+| `read` | `get_task_graph` | 任务的探索图总览 |
+| `read` | `list_task_findings` | 任务的确认漏洞（不含原始请求/响应流量） |
+| `read` | `list_companies` / `list_task_categories` / `list_llm_profiles` | 建任务时可选的企业、分类、模型配置（不含 API Key） |
+| `task:create` | `spawn_task` | 新建并启动任务，可带 `company_ids`、`category_id` |
+| `task:control` | `pause_task` / `resume_task` / `add_task_hint` | 暂停、恢复、补充提示 |
+
+ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对应某个企业或某个任务分类下的一组任务。
+
+不会暴露的能力：建/改自定义工具、MCP、skill，workspace 文件读写，LLM 密钥，系统设置。
+
+#### 令牌的限制项
+
+- **限定企业**：勾选后，令牌只能在这些企业下建任务（必须带 `company_ids`，且目标地址须归属这些企业的范围），也只能看到、控制这些企业下的任务，其余任务对它表现为不存在。这是把任务绑定到企业的资产范围，不是网络层拦截；要硬性限制任务能访问什么，请配合资产拦截规则。
+- **未结束任务上限**：该令牌创建的、尚未结束的任务数（含暂停和排队）。
+- **每小时建任务上限**：按该令牌过去一小时创建的任务数计，任务删除后仍计入。
+- **有效期**与**吊销**：吊销立即生效，不可恢复。
+
+#### 审计
+
+每次工具调用都会记录：令牌、工具、参数、是否成功、失败原因、来源地址、时间，包括因权限不足被拒绝的调用。在设置页的「调用审计」查看，保留最近 20000 条。
+
+#### 安全提示
+
+- 创建任务会对目标发起真实的安全测试，只把 `task:create` 令牌交给可信的智能体，并尽量限定企业、设置限额。
+- 任务描述、漏洞摘要等返回内容可能包含来自被测目标的文本，对智能体而言是不可信输入，可能夹带提示注入。
+- 带 `Origin` 头的跨源浏览器请求会被拒绝（403），`/mcp` 不发送 CORS 头。
 
 ### 反向代理部署（HTTPS / 只开放 443）
 
@@ -477,6 +489,22 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
     }
+
+    # 一键备份 / 恢复：允许大体积备份流式上传与下载，避免触发默认 1m 限制与请求体缓冲
+    location /api/system/backup/ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
 }
 ```
 
@@ -490,11 +518,11 @@ server {
 
 ### 同一漏洞归并与统一报告
 
-发现页默认「按漏洞」。原始上报、按任务及按资产保留原来的表格、状态和操作按钮，仅已归并记录改为可展开的漏洞文件夹。同一任务内，Reporter 依据目标、接口参数、权限边界、根因及验证证据确认同一实际缺陷后形成文件夹；仅类型或名称相同不会作为自动归并依据。严重程度、接口、后端或读写影响不同仍可能是同一漏洞；反之，共用登录入口或令牌不能单独证明同一根因。有关联但共同根因无法确认时提交人工建议。文件夹的 `严/高/中/低` 数量按原始记录统计，例如 `0/1/1/1`；发现页的独立漏洞数按文件夹去重，等级数量按原始上报统计，列表及文件夹详情不显示统一评级标签。原始上报内容、评级、状态、报告及证据不被覆盖。
+发现页默认「按漏洞」。原始上报、按任务及按资产保留原来的表格、状态和操作按钮，仅已归并记录改为可展开的漏洞文件夹。同一任务内，Reporter 依据目标、接口参数、权限边界、根因及验证证据由 AI 直接判断是否属于同一实际缺陷并自动完成合并；仅类型或名称相同不会作为自动归并依据。严重程度、接口、后端或读写影响不同仍可能是同一漏洞；反之，共用登录入口或令牌不能单独证明同一根因。证据不足以确认同一根因时保持独立记录，不再生成需要人工勾选确认的合并建议。文件夹的 `严/高/中/低` 数量按原始记录统计，例如 `0/1/1/1`；发现页的独立漏洞数按文件夹去重，等级数量按原始上报统计，列表及文件夹详情不显示统一评级标签。原始上报内容、评级、状态、报告及证据不被覆盖。
 
-点击箭头展开原始记录，点击文件夹标题查看统一报告、原始记录及归并历史。证据不足的建议需要点击「确认归并」；否决或移出后，这些关系不会被 Agent 自动再次归并。移出成员不删除原漏洞，不足两条时解散文件夹并保留历史。继承任务的漏洞组保持只读。
+点击箭头展开原始记录，点击文件夹标题查看统一报告、原始记录及归并历史。若对 AI 自动合并结果有异议，可在文件夹成员中移出成员；移出后，这些关系不会被 Agent 自动再次归并。移出成员不删除原漏洞，不足两条时解散文件夹并保留历史。继承任务的漏洞组保持只读。
 
-新上报由现有 Reporter 生成独立报告并检查重复。升级首次补充 Reporter 的归并工具和运行指引，保留自定义提示词及触发设置；已删除或停用的 Reporter 不会重建、启用。历史记录不会自动扫描：展开并选择原始记录，点击「整理所选」，按任务分别排队执行，可查看执行记录及失败信息。同一任务已有排队或运行中的整理时拒绝重复提交。历史整理以只读方式复用原报告，禁止覆盖原报告或补绑证据；已有报告为空或过期时如实说明，单独通过报告撰写流程处理。结束前需提交每条所选记录的根因判断，检查读取范围、建议、统一报告完整性及版本，通过验收才显示完成。文件夹详情可重新生成统一报告；需要启用 Reporter 并配置可用模型。判断和写作会消耗模型 token，候选检索先分页返回摘要，详情证据按需读取，不重新探测目标。
+新上报由现有 Reporter 生成独立报告并自动检查、完成重复归并。升级后自动停用旧版人工确认建议工具并刷新运行指引，保留自定义提示词及触发设置；已删除或停用的 Reporter 不会重建、启用。历史记录可在发现页或任务详情的「发现」页签直接点击「AI 自动合并」，无需人工勾选漏洞，系统按任务自动排队由 AI 判断并完成合并，可查看执行记录及失败信息。同一任务已有排队或运行中的合并整理时自动跳过或拒绝重复提交。历史整理以只读方式复用原报告，禁止覆盖原报告或补绑证据；已有报告为空或过期时如实说明，单独通过报告撰写流程处理。结束前需提交每条记录的根因判断（`merged` 或 `independent`），检查读取范围、归并状态及统一报告完整性，通过验收才显示完成。文件夹详情可重新生成统一报告；需要启用 Reporter 并配置可用模型。判断和写作会消耗模型 token，候选检索先分页返回摘要，详情证据按需读取，不重新探测目标。
 
 成员、报告或证据变化后统一报告标记待更新，写入时校验实际读取版本。导出默认每组一份统一报告及未归并记录，可勾选「包含原始子报告」；统一报告未生成或过期时附明确说明及全部原始材料。原始上报显示所属任务、资产及时间；按任务先展开任务，再展开漏洞文件夹；按资产保留资产树，命中任一成员即展示整个文件夹，展开时标明未命中筛选的成员。折叠状态只读取轻量摘要，不加载成员报告。升级沿用启动时幂等数据库迁移，无需执行独立 SQL。
 
@@ -708,6 +736,8 @@ flowchart TB
 </div>
 
 ---
+> **关于 `norma` SDK**：agent 能力由 `norma` SDK 提供。上游 `Autumn-27/norma` 仓库已下线，本仓库通过 `go.mod` 的 `replace` 指向公开镜像 [noobxiaomeng/artex-norma-custom](https://github.com/noobxiaomeng/artex-norma-custom) 的 `v0.4.3-artex.2` 标签——它在 v0.4.3 基础上叠加了本分支需要的补丁（`BashBaseEnv` 基底环境白名单、`ShellWrapHook` 执行者沙箱钩子、工具子进程资源守卫、流式与转录加固）。`go build ./...` 无需任何额外配置即可完成。
+
 ## 参考
 
 https://github.com/oritera/Cairn
@@ -717,9 +747,15 @@ https://github.com/oritera/Cairn
 
 ### 开源协议
 
-本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 授权，完整条款见仓库根目录的 [LICENSE](LICENSE) 文件。
+本项目 Fork 自 [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX)，保留原始提交历史与上游版权归属，现由 [ChainReactors](https://www.chainreactors.ai) 维护。本项目在个人学习与教育研究场景下采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 授权，完整条款见仓库根目录的 [LICENSE](LICENSE) 文件。
 
 这意味着任何人都可以自由使用、修改和分发本项目，但**衍生作品必须同样以 AGPL-3.0 开源**；特别地，**若你修改本项目并通过网络（如部署为在线服务）向用户提供，也必须向这些用户公开对应的完整源码**。
+
+**商业使用与合作**：如希望在商业或闭源环境中使用本项目且不受 AGPL-3.0 开源义务限制，请联系 [business@chainreactors.ai](mailto:business@chainreactors.ai) 获取商业授权或洽谈合作。
+
+**贡献声明**：提交 Pull Request 即表示你同意你的贡献可同时在 AGPL-3.0 与本项目的商业许可下使用。
+
+**ARTEX (forked from [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX)), maintained by [ChainReactors](https://www.chainreactors.ai)**
 
 > ⚠️ **重要提示**：开源协议本身不限制软件的使用用途。以下的「使用限制」与「免责声明」是作者对使用者的额外约定与郑重声明，请务必遵守。
 

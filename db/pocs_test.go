@@ -337,7 +337,7 @@ func TestSearchPocs(t *testing.T) {
 	seeds := seedPocs(t, d, pocSearchFixture())
 	uncategorized, exploit := "", poc.CategoryExploit
 	term := func(s string) *string { return &s }
-	// 通用 / SRC 档可见的两类，以及它加上未分类（档位可见性传给库时的形状）。
+	// SRC 档可见的两类，以及它加上未分类（档位可见性传给库时的形状）。
 	visible := []string{poc.CategoryRecon, poc.CategoryVerify}
 	withUncategorized := []string{"", poc.CategoryRecon, poc.CategoryVerify}
 	cases := []struct {

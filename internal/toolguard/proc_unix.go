@@ -24,3 +24,15 @@ func killProcessIDs(pids []int) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 }
+
+// On Unix every descendant stays in the command's process group, which is
+// killed when the command ends, so there is no tree to own. The hooks exist so
+// that the runner reads the same on every platform (the real ones are in
+// proc_windows.go).
+type treeOwner struct{}
+
+func prepareTreeOwnership(*exec.Cmd) {}
+
+func ownTreeOwnership(*exec.Cmd) (*treeOwner, error) { return nil, nil }
+
+func (*treeOwner) release() int { return 0 }

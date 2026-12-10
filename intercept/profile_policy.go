@@ -92,14 +92,49 @@ func ApplyProfilePolicy(p *ProfilePolicy, r compiledRule, dec Decision) Decision
 	case db.ClassEvidenceOnly:
 	case "":
 	}
-	if dec.Action == "ask" && p.AskTimeoutSeconds > 0 {
-		dec.TimeoutEnabled = true
-		dec.TimeoutSeconds = p.AskTimeoutSeconds
-		if p.AskTimeoutAction != "" {
-			dec.TimeoutAction = p.AskTimeoutAction
-		}
+	// 2026-12-10 老大定（D3 裁决）：往共享 PoC 库写素材的那条审批（v6）也吃档位的审批超时——
+	// 通用档「审批 1 秒后放行」对它同样生效。此前的豁免（独立审查 I-5）随之取消。
+	return ApplyApprovalPolicy(p, dec)
+}
+
+// ApplyApprovalPolicy 把档位的审批超时策略套到一条结论上，规则审批与模型裁决的 ask 共用：
+//
+//  1. 只有 ask 会动：放行与拒绝没有「等多久」可言。
+//  2. 档位给了正秒数时单向覆盖，并且必须同时置 TimeoutEnabled=true（内置种子全是 false/60/deny，
+//     不置 true 的话 HandleAsk 会无限等待、档位的 600s/deny 或 1s/allow 永不生效）。
+//  3. 档位只给秒数、没给超时动作时保留结论自己的超时动作。
+//
+// 规则审批从 ApplyProfilePolicy 走到这里；模型裁决的 ask 走 shortenApprovalWait（多一条「不延长」）。
+func ApplyApprovalPolicy(p *ProfilePolicy, dec Decision) Decision {
+	if p == nil || dec.Action != "ask" || p.AskTimeoutSeconds <= 0 {
+		return dec
+	}
+	dec.TimeoutEnabled = true
+	dec.TimeoutSeconds = p.AskTimeoutSeconds
+	if p.AskTimeoutAction != "" {
+		dec.TimeoutAction = p.AskTimeoutAction
 	}
 	return dec
+}
+
+// 模型裁决的 ask 自带的等待没写时，HandleAsk 实际等多久（见 HandleAsk 的回落值）。
+const defaultAskWaitSeconds = 60
+
+// shortenApprovalWait 是模型裁决的 ask 套档位审批策略的口径（2026-12-10 起 Interceptor.Judge 用它）：通用档 1 秒后放行，
+// 不再等判官自己的 300 秒；但只缩短、不延长——档位的秒数比结论自己的等待短才覆盖。红队档的 600 秒比判官的 300 秒长，
+// 保持判官原来的等待不变（这次放宽说的是通用档，红队档、SRC 档不动）。
+func shortenApprovalWait(p *ProfilePolicy, dec Decision) Decision {
+	if p == nil || dec.Action != "ask" || p.AskTimeoutSeconds <= 0 {
+		return dec
+	}
+	own := dec.TimeoutSeconds
+	if !dec.TimeoutEnabled || own <= 0 {
+		own = defaultAskWaitSeconds
+	}
+	if p.AskTimeoutSeconds >= own {
+		return dec
+	}
+	return ApplyApprovalPolicy(p, dec)
 }
 
 // ruleSuppressed 判定「这条规则对这份输入本来就不该命中」，与档位无关（policy 为 nil
@@ -152,6 +187,17 @@ var (
 	artexSelfScriptRE = regexp.MustCompile(db.ArtexSelfScriptPattern)
 )
 
+// artexSelfRedirectAlt 是规则文本里「> 重定向落进数据目录」的那一支（db.artexSelfNamedAlts 的最后一支，原文一字不差）。
+// 这一支另有按落点判的豁免（platform_data.go 的 redirectIntoOwnWorkspace）：artexSelfRedirectRE 只含它，
+// artexSelfNoRedirectRE 含其余各支——一段命令还因为别的分支命中（rm、find、psql…）时豁免不成立。
+const artexSelfRedirectAlt = `|>\s*[^\n"';|]{0,120}artex[\\/]+data[\\/]`
+
+var (
+	// 与整份规则一样不分大小写（规则文本以 (?i) 开头）。
+	artexSelfRedirectRE   = regexp.MustCompile(`(?i)` + artexSelfRedirectAlt[1:])
+	artexSelfNoRedirectRE = regexp.MustCompile(strings.Replace(db.ArtexSelfPattern, artexSelfRedirectAlt, "", 1))
+)
+
 // remoteExecVerbs 是「命令作用在远端」的段首动词：这些段里的 ARTEX 字样不是打本机。
 var remoteExecVerbs = map[string]bool{
 	"ssh": true, "scp": true, "sftp": true, "rsync": true, "winrm": true,
@@ -189,16 +235,25 @@ var interpreterHeads = map[string]bool{"node": true, "perl": true, "ruby": true,
 //
 // 不是 shell 的工具（Write、add_poc、WebFetch…）没有远端豁免：它们读写的一定是本机，入参里多带一个
 // 远端样子的 command 字段不能让它躲过去（2026-12-03 实测第 5 类）。
+//
+// 本机的、只因为 > 重定向落进数据目录才命中、落点又都在这次调用可写的范围里（自己的任务目录）的那一段不算命中
+// （2026-12-10，任务 #30 复盘 R11；见 platform_data.go 的 redirectIntoOwnWorkspace）——与 Write / Edit 一族同一口径。
 func artexSelfLocalAnchored(scan ruleScan) bool {
 	text, ok := selfCommandText(scan.toolName, scan.toolInput)
 	if !ok {
 		return true
 	}
-	return artexSelfTextLocal(text)
+	return artexSelfTextLocalIn(text, scan.workingDir)
 }
 
-// artexSelfTextLocal 报告一段命令文本里有没有「命中规则、且本机锚定」的段。
+// artexSelfTextLocal 报告一段命令文本里有没有「命中规则、且本机锚定」的段（工作目录不知道，没有重定向豁免）。
 func artexSelfTextLocal(text string) bool {
+	return artexSelfTextLocalIn(text, "")
+}
+
+// artexSelfTextLocalIn 同 artexSelfTextLocal；workingDir 是这次调用的工作目录，重定向落进自己的任务目录时
+// 那一段不算命中（见 platform_data.go 的 redirectIntoOwnWorkspace）。
+func artexSelfTextLocalIn(text, workingDir string) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
@@ -209,9 +264,13 @@ func artexSelfTextLocal(text string) bool {
 		if !artexSelfRE.MatchString(seg) {
 			continue
 		}
-		if segmentLocalAnchor(seg, artexSelfScriptRE.MatchString(seg)) {
-			return true
+		if !segmentLocalAnchor(seg, artexSelfScriptRE.MatchString(seg)) {
+			continue
 		}
+		if redirectIntoOwnWorkspace(text, seg, workingDir) {
+			continue
+		}
+		return true
 	}
 	return false
 }

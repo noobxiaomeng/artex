@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -167,8 +168,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if c.proxyCACert != "" && proxyAddr != "" {
 		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
 	}
-	bashEnv := proxyEnv(webFetchProxy, c.proxyCACert)
+	baseEnv := shellBaseEnv()
+	bashEnv := localToolEnv(webFetchProxy, c.proxyCACert, c.workDir, runtime.GOOS == "windows")
 	if sandboxActive {
+		// 沙箱里的命令跑在容器里，环境整体换成容器那份：宿主机的工具默认值（toolenv.go）不适用。
 		if proxyAddr != "" && c.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
 			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
 		} else {
@@ -196,8 +199,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		BraveSearchAPIKey:  ws.BraveKey,
 		TavilySearchAPIKey: ws.TavilyKey,
 		WebSearchProxy:     ws.Proxy,
-		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA
-		BashBaseEnv:        shellBaseEnv(),
+		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA，另带本机的工具默认值（见 toolenv.go）
+		BashBaseEnv:        baseEnv,
 		WorkingDir:         sessionWorkDir,
 		MaxDuration:        maxDuration,
 		Compaction:         compactionConfig(c.window),

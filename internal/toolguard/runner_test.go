@@ -89,21 +89,58 @@ func TestWatchdogLimitsDescendantMemory(t *testing.T) {
 	}
 }
 
+// A one-shot command must not leave workers behind. Task #30 left dozens of
+// orphans on Windows: `nohup … &` there points its Windows parent at a dead
+// spawn helper, so nothing that walks parent ids can find it afterwards, and a
+// native process started detached is not in the tree either. Each case proves
+// the leftover is gone by something it would have done later, not by asking
+// the mechanism that reaped it.
 func TestRunDoesNotLeaveBackgroundChildren(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix process-group cleanup")
-	}
 	marker := filepath.Join(t.TempDir(), "child-survived")
-	cmd := exec.Command("bash", "-c", `(sleep 0.4; touch "$1") & printf done`, "guard-test", marker)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	res := Run(ctx, Config{}, cmd)
-	if res.Err != nil || res.Output != "done" {
-		t.Fatalf("unexpected result: %+v", res)
+	markerEnv := append(os.Environ(), "ARTEX_TEST_MARKER="+marker)
+	cases := []struct {
+		name       string
+		cmd        *exec.Cmd
+		wantOutput string
+		needs      []string // programs the case needs beyond the shell it starts with
+	}{
+		{"msys background subshell", exec.Command("bash", "-c", `(sleep 0.6; touch "$1") & printf done`, "guard-test", marker),
+			"done", nil},
+		{"detached native process", exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+			`Start-Process -WindowStyle Hidden cmd -ArgumentList "/c ping -n 3 127.0.0.1 >nul & type nul > $env:ARTEX_TEST_MARKER"`),
+			"", nil},
+		// A native program started by Git Bash is not MSYS's own: it belongs to the job too.
+		{"native process left behind from Git Bash", exec.Command("bash", "-c",
+			`cmd //c "ping -n 3 127.0.0.1 >nul & type nul > $ARTEX_TEST_MARKER" & printf done`),
+			"done", []string{"cmd"}},
+		{"native process left behind by a script", exec.Command("bash", "-c",
+			`python -c "import subprocess,sys; subprocess.Popen(['cmd','/c','ping -n 3 127.0.0.1 >nul & type nul > '+sys.argv[1]])" "$ARTEX_TEST_MARKER"; printf done`),
+			"done", []string{"python"}},
 	}
-	time.Sleep(550 * time.Millisecond)
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("command left descendants running: stat = %v", err)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := exec.LookPath(c.cmd.Path); err != nil {
+				t.Skip(c.cmd.Path + " not available")
+			}
+			for _, prog := range c.needs {
+				if _, err := exec.LookPath(prog); err != nil {
+					t.Skip(prog + " not available")
+				}
+			}
+			_ = os.Remove(marker)
+			c.cmd.Env = markerEnv
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			res := Run(ctx, Config{}, c.cmd)
+			if res.Err != nil || res.Output != c.wantOutput {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			// The marker would be written 0.6–2 s after the root exits.
+			time.Sleep(3 * time.Second)
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command left descendants running: stat = %v", err)
+			}
+		})
 	}
 }
 

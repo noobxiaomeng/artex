@@ -59,6 +59,17 @@ func engagementModeOf(t *Task) *engagement.Mode {
 	return mode
 }
 
+// taskDerivesConversations 报告平台要不要为这个任务自动派生会话：发现登记后的复测复核、按发现 / 目标
+// 触发的报告会话。按任务所用作战模式的 automation.auto_review 判——没绑模式、或模式没表态，就是要。
+// 人工补写报告不经这里（那是人点的）。没有任务号的触发（定时）照旧派生。
+func (s *Server) taskDerivesConversations(taskID int64) bool {
+	if taskID <= 0 || s.m == nil {
+		return true
+	}
+	task, _ := s.m.Task(strconv.FormatInt(taskID, 10))
+	return engagementModeOf(task).AutoReviewEnabled()
+}
+
 // 作战模式 key 与当前阶段是展示字段：阶段由作战接口与规划循环改写，列表/详情同时在读，
 // 与档位展示字段共用一把锁。
 func (t *Task) engagementMode() string {
@@ -100,7 +111,8 @@ func modeDenyConstraints(mode *engagement.Mode) []db.TaskConstraintInput {
 	return out
 }
 
-// inheritEngagement 让子任务沿用父任务的作战模式：模式带来的禁止项不能因为拆成了子任务就失效。
+// inheritEngagement 让子任务沿用父任务的作战模式：模式带来的禁止项不能因为拆成了子任务就失效，自动化的默认值
+// 也一样（CTF 竞赛不算资产覆盖度；调用方明说了的保留）。
 // 返回拼了简报的描述；父任务没绑模式时什么都不改。子任务的档位照旧是通用档，简报也按通用档生成。
 func inheritEngagement(parent *Task, description string, opts *db.TaskCreateOptions) string {
 	mode := engagementModeOf(parent)
@@ -109,6 +121,10 @@ func inheritEngagement(parent *Task, description string, opts *db.TaskCreateOpti
 	}
 	opts.EngagementMode = mode.Key
 	opts.Constraints = modeDenyConstraints(mode)
+	if opts.CoverageEnabled == nil {
+		coverage := mode.CoverageDefault()
+		opts.CoverageEnabled = &coverage
+	}
 	return engagement.AppendBrief(description, engagementModes().Brief(mode, taskprofile.DefaultKey))
 }
 

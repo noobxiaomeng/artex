@@ -21,7 +21,7 @@ import (
 // 给 fofa_scout 绑 search_poc、在它的提示词里写纪律，要等那个缺陷修了才生效，这里一并钉住。
 
 // scoutPocSpecs 是每个用例都会写进本地 PoC 库的几条：两条 tomcat 的验证类、一条 tomcat 的利用类
-// （通用 / SRC 档看不到）、一条停用的、一条 spring_boot 的验证类。
+// （SRC 档看不到；通用档 2026-12-10 起看得到）、一条停用的、一条 spring_boot 的验证类。
 var scoutPocSpecs = []struct {
 	key, name, product, category string
 	enabled                      bool
@@ -189,7 +189,8 @@ func TestLinkScoutPocs(t *testing.T) {
 	}
 
 	t.Run("命中的 PoC 按产品列进事实，挂在意图下；库里没有的产品也点明", func(t *testing.T) {
-		f, fact := run(t, "general", []string{"Apache-Tomcat"}, []string{"nginx/1.25.3"}, []string{"Spring Boot"}, nil)
+		// SRC 档看不到利用类；通用档 2026-12-10 起看得到，见下一个用例。
+		f, fact := run(t, "src", []string{"Apache-Tomcat"}, []string{"nginx/1.25.3"}, []string{"Spring Boot"}, nil)
 		if fact.Kind != db.KindFact || fact.Origin != FofaScoutAgentKey || fact.State != "confirmed" {
 			t.Fatalf("事实的形态不对：kind=%s origin=%s state=%s", fact.Kind, fact.Origin, fact.State)
 		}
@@ -201,7 +202,7 @@ func TestLinkScoutPocs(t *testing.T) {
 		}
 		for _, lack := range []string{f.pocRef("r36-scout-tomcat-rce"), f.pocRef("r36-scout-tomcat-off")} {
 			if strings.Contains(text, lack) {
-				t.Errorf("通用档看不到利用类、停用的也不列，事实里不该有 %s：\n%s", lack, text)
+				t.Errorf("SRC 档看不到利用类、停用的也不列，事实里不该有 %s：\n%s", lack, text)
 			}
 		}
 		summary, _ := payload["summary"].(string)
@@ -217,14 +218,16 @@ func TestLinkScoutPocs(t *testing.T) {
 		}
 	})
 
-	t.Run("红队档看得到利用类", func(t *testing.T) {
-		f, fact := run(t, "redteam", []string{"Tomcat"})
-		_, text := factText(t, fact)
-		if !strings.Contains(text, f.pocRef("r36-scout-tomcat-rce")) {
-			t.Fatalf("红队档应列出利用类的 PoC %s：\n%s", f.pocRef("r36-scout-tomcat-rce"), text)
-		}
-		if strings.Contains(text, f.pocRef("r36-scout-tomcat-off")) {
-			t.Fatalf("停用的 PoC 不该列：\n%s", text)
+	t.Run("通用档与红队档看得到利用类", func(t *testing.T) {
+		for _, key := range []string{"general", "redteam"} {
+			f, fact := run(t, key, []string{"Tomcat"})
+			_, text := factText(t, fact)
+			if !strings.Contains(text, f.pocRef("r36-scout-tomcat-rce")) {
+				t.Errorf("%s 档应列出利用类的 PoC %s：\n%s", key, f.pocRef("r36-scout-tomcat-rce"), text)
+			}
+			if strings.Contains(text, f.pocRef("r36-scout-tomcat-off")) {
+				t.Errorf("%s 档：停用的 PoC 不该列：\n%s", key, text)
+			}
 		}
 	})
 

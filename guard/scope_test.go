@@ -102,7 +102,8 @@ func TestScopePolicyFromDefinition(t *testing.T) {
 		exemptNonEmpty bool
 	}
 	profiles := map[string]want{
-		"general": {out: "record", load: "allow", askSecs: 0, askAct: "", exemptNonEmpty: true},
+		// 通用档 2026-12-10 起：转人工的审批等 1 秒没人答就放行（老大定，任务 #30 复盘 R2）。
+		"general": {out: "record", load: "allow", askSecs: 1, askAct: "allow", exemptNonEmpty: true},
 		"src":     {out: "deny", load: "deny", askSecs: 0, askAct: "", exemptNonEmpty: true},
 		"redteam": {out: "ask", load: "deny", askSecs: 600, askAct: "deny", exemptNonEmpty: false},
 	}

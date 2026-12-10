@@ -8,6 +8,15 @@ export const supplementUIMessages = {
     "只有启用拦截的工具才会进入规则匹配；其余工具直接放行。例外：内置规则「本机凭据裸读（平台配置文件）」「本机凭据裸读（别的工具的配置文件）」对白名单外的工具同样生效；「本机凭据裸读（系统账号文件）」「本机凭据裸读（SSH 私钥）」对 Read / Grep 工具同样生效（它们不经 shell 就能读本机文件）",
     'Only tools with interception enabled go through rule matching; all other tools pass through. Exceptions: the built-in rules "Raw local credential read (platform config file)" and "Raw local credential read (other tools\' config files)" also apply to tools outside the whitelist; "Raw local credential read (system account files)" and "Raw local credential read (SSH private keys)" also apply to the Read / Grep tools (they can read local files without going through a shell).',
   ],
+  "supplement.judgeTaskFailAction": ["任务里失败时（重试耗尽后）", "On failure inside tasks (after retries)"],
+  "supplement.judgeTaskFailActionHint": [
+    "任务里判官超时或出错时按这里选择的动作处理并留痕，不再等人审批；挂了任务的会话（复测、报告等）也按这一项，不挂任务的独立会话仍按上一项。默认放行。",
+    "When the judge times out or errors inside a task, this action applies and is recorded instead of waiting for a human; conversations attached to a task (retests, reports) follow this setting too, while standalone conversations keep the setting above. Defaults to allow.",
+  ],
+  "supplement.judgeScopeNote": [
+    "语义裁决只管必须裁决的调用：会离开本机的工具（网页抓取、搜索、MCP），以及命令里动了本机的部分（装软件、改系统配置与账号、大删与格式化、隧道、关防护与清日志、下载即执行、PowerShell、LOLBIN、把宿主目录挂进容器）。对目标发包的命令、本地分析、读写文件工具不送模型，拦截记录的原因里写「免语义裁决」；名单之外的工具一律送（内部记账工具不在拦截清单里，到不了这一层）。静态规则对所有调用照常生效。",
+    "The semantic judge only reviews what must be reviewed: tools that leave this machine (web fetch, search, MCP) and commands that touch the host (installing software, system config and accounts, mass deletes and formatting, tunnels, disabling protection or clearing logs, download-and-execute, PowerShell, LOLBINs, mounting host directories into containers). Commands sent to targets, local analysis and file tools are not sent to the model and their intercept records say judge-skipped; every tool outside the file-tool list is sent (bookkeeping tools are not in the intercept scope at all). Static rules still apply to every call.",
+  ],
   "supplement.rotateAllProfiles": ["全员轮转", "Rotate all profiles"],
   "supplement.rotateAllProfilesDescription": [
     "默认关闭：激活配置恒为链首，其余只在失败时回落。开启后每次调用在下面这些配置间轮流选链首（不看优先级），任务自己的 LLM 配置链同理；指定了模型的 Agent 不受影响。",
@@ -268,8 +277,8 @@ export const supplementUIMessages = {
     "Quick toggles (change just this item without opening the editor)",
   ],
   "supplement.pocFlagsHint": [
-    "停用与已验证是人做的决定：重复导入不会把它们改回去。「利用」只有红队档的 Agent 能检索到（信息收集、验证、未分类各档都能）；导入按严重度自动归类，一份实际会写文件的模板也会标成「验证」——要限制它，手动改成「利用」。",
-    'Disabled and verified are human decisions: re-importing does not change them back. "Exploit" entries can only be retrieved by Agents in the red-team tier (recon, verify and unclassified work in every tier); imports are categorized automatically by severity, and a template that actually writes files is also marked "verify" — to restrict it, change it to "exploit" manually.',
+    "停用与已验证是人做的决定：重复导入不会把它们改回去。「利用」通用档与红队档的 Agent 能检索到（信息收集、验证、未分类各档都能；SRC 档检索不到利用类）；导入按严重度自动归类，一份实际会写文件的模板也会标成「验证」——要限制它，手动改成「利用」。",
+    'Disabled and verified are human decisions: re-importing does not change them back. "Exploit" entries can be retrieved by Agents in the general and red-team tiers (recon, verify and unclassified work in every tier; the SRC tier cannot search exploit entries); imports are categorized automatically by severity, and a template that actually writes files is also marked "verify" — to restrict it, change it to "exploit" manually.',
   ],
   "supplement.deletePocPrefix": ["删除 PoC「", 'Delete PoC "'],
   "supplement.deletePocDescription": [

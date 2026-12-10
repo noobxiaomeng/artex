@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -501,6 +502,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			OwnerID: strconv.FormatInt(taskID, 10),
 		})
 	}
+	baseEnv := shellBaseEnv()
+	bashEnv := localToolEnv(webFetchProxy, p.proxyCACert, p.workDir, runtime.GOOS == "windows")
 	opts := agentcore.Options{
 		Provider:          p.prov,
 		SystemPrompt:      system,
@@ -522,9 +525,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:            proxyEnv(webFetchProxy, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		BashBaseEnv:        shellBaseEnv(),                         // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
-		WorkingDir:         taskDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA，另带本机的工具默认值（见 toolenv.go）
+		BashBaseEnv:        baseEnv, // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
+		WorkingDir:         taskDir, // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:      cmdOutDir(taskDir),
 		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:        maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余

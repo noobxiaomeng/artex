@@ -85,7 +85,7 @@ func RuntimeFrom(ctx context.Context) *Runtime {
 // PocCategoryVisible 报告本档位能不能检索、写入这一类 PoC。
 //
 // 没挂档位、档位没配置类别（3.3 之前的快照）、或者条目未分类时都不限：类别只用来把「利用类」挡在
-// 通用 / SRC 档之外，不是把没配置的档位锁成什么都看不到。检索与写入两个方向都调它，口径只有这一处。
+// 配置里没有它的档位（现在是 SRC 档）之外，不是把没配置的档位锁成什么都看不到。检索与写入两个方向都调它，口径只有这一处。
 func (r *Runtime) PocCategoryVisible(category string) bool {
 	unrestricted := r == nil || category == "" || len(r.PocVisibleCategories) == 0
 	return unrestricted || slices.Contains(r.PocVisibleCategories, category)

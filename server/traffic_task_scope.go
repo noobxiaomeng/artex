@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/traffic"
@@ -162,6 +163,53 @@ func runTasksFrom(ctx context.Context) []int64 {
 	}
 	if taskID := intercept.TaskIDFromContext(ctx); taskID > 0 {
 		return []int64{taskID}
+	}
+	return nil
+}
+
+// ownershipScope carries the tasks whose findings a conversation turn may
+// rewrite: the ones its runs were started with. It is set even when it is
+// empty — a plain session is not narrowed, whatever tasks it is merely
+// associated with (see Server.conversationStartedTasks).
+type ownershipScope struct {
+	tasks []int64
+}
+
+type ownershipKey struct{}
+
+func withOwnershipTasks(ctx context.Context, tasks []int64) context.Context {
+	return context.WithValue(ctx, ownershipKey{}, ownershipScope{tasks: positiveTasks(tasks)})
+}
+
+// ownedTasksFrom names the tasks whose findings this run may rewrite. A
+// conversation turn carries its scope explicitly (set, possibly empty); an
+// engine run carries none and falls back to runTasksFrom.
+func ownedTasksFrom(ctx context.Context) (tasks []int64, set bool) {
+	scope, ok := ctx.Value(ownershipKey{}).(ownershipScope)
+	if !ok {
+		return runTasksFrom(ctx), false
+	}
+	return scope.tasks, true
+}
+
+// findingBelongsToRun reports whether a run may rewrite this finding: a run
+// bound to tasks may only touch findings of those tasks, a run bound to no task
+// (a plain session) is not narrowed. lookupErr is the error of reading the
+// finding — one that could not be read is treated as not writable.
+func findingBelongsToRun(f *db.DBFinding, tasks []int64, lookupErr error) error {
+	if lookupErr != nil {
+		return lookupErr
+	}
+	// The lookup reports "no such row" without an error; there is nothing to
+	// rewrite then, whatever this run is bound to.
+	if f == nil {
+		return fmt.Errorf("这条发现已经不在了（可能刚被删除），不能在这里改它的报告")
+	}
+	if len(tasks) == 0 {
+		return nil
+	}
+	if f.TaskID == nil || !slices.Contains(tasks, *f.TaskID) {
+		return fmt.Errorf("这条发现不属于本轮会话绑定的任务，不能在这里改它的报告")
 	}
 	return nil
 }

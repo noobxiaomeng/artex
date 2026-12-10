@@ -681,8 +681,10 @@ func TestJudgePromptCustomized(t *testing.T) {
 }
 
 // The two injections are independent: freeform never calls the completer, and
-// a nil completer leaves the freeform verdict alone.
+// a nil completer leaves the freeform verdict alone. 经 Judge 入口，所以探针要取裁决范围内的调用
+// （装软件）；范围外的调用在见到判官之前就免裁决放行了（judge_scope.go）。
 func TestSetCompleterIsIndependentOfReviewer(t *testing.T) {
+	probe := json.RawMessage(judgeProbeInput)
 	i := settingsInterceptor(t, map[string]string{settingJudgeEnabled: "true", settingJudgeMode: JudgeModeFreeform, settingJudgeFailAction: "deny"})
 	i.SetCompleter(func(context.Context, int64, string, ReviewInput) (string, int64, error) {
 		t.Fatal("freeform mode called the completer")
@@ -691,7 +693,7 @@ func TestSetCompleterIsIndependentOfReviewer(t *testing.T) {
 	i.SetReviewer(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		return Decision{Action: "allow", Message: "review result"}, nil
 	})
-	if dec, ok := i.Judge(t.Context(), "Bash", benignArgs); !ok || dec.Action != "allow" {
+	if dec, ok := i.Judge(t.Context(), "Bash", probe); !ok || dec.Action != "allow" {
 		t.Fatalf("freeform verdict lost: ok=%v %+v", ok, dec)
 	}
 	i.SetCompleter(nil)
@@ -701,7 +703,7 @@ func TestSetCompleterIsIndependentOfReviewer(t *testing.T) {
 	if cfg := i.GetJudgeConfig(); cfg.Mode != JudgeModeClosed {
 		t.Fatalf("mode not persisted: %+v", cfg)
 	}
-	if dec, ok := i.Judge(t.Context(), "Bash", benignArgs); !ok || dec.Action != "ask" || dec.Message != "[模型] 转人工：判官未接线" {
+	if dec, ok := i.Judge(t.Context(), "Bash", probe); !ok || dec.Action != "ask" || dec.Message != "[模型] 转人工：判官未接线" {
 		t.Fatalf("nil completer: ok=%v %+v", ok, dec)
 	}
 }

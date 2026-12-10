@@ -2285,6 +2285,13 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 	if mode != nil && strings.TrimSpace(req.Profile) == "" && strings.TrimSpace(req.Mode) == "" {
 		req.Profile = mode.Profile
 	}
+	// 模式可以给「资产覆盖度」开关定默认值（CTF 竞赛看的是解出多少题，不算覆盖率）：
+	// 请求没明说才用模式的默认值，前端建任务页的复选框预填的是同一个值。
+	coverageEnabled := req.CoverageEnabled
+	if coverageEnabled == nil && mode != nil {
+		def := mode.CoverageDefault()
+		coverageEnabled = &def
+	}
 	// 档位/口径归一放在写库之前：未知档位一律 400，且 mode 列由档位派生（不再由请求直传）。
 	profileKey, stanceOut, err := db.NormalizeTaskProfile(req.Profile, req.Stance, req.Mode)
 	if err != nil {
@@ -2302,7 +2309,7 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled:   req.CoverageEnabled,
+		CoverageEnabled:   coverageEnabled,
 		ShareGlobalAssets: req.ShareGlobalAssets,
 		Remark:            remark,
 		WorkerCount:       req.WorkerCount,

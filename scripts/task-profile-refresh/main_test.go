@@ -163,8 +163,9 @@ func TestRefreshTask(t *testing.T) {
 	}
 
 	// 版本号不动、只改一条规则（3.5 那次改定义就是没升版本号）：照样要刷新。
+	// 通用档 2026-12-10 起不启用只取证规则类，快照里没有这个键（omitempty）：取不到按 false 算。
 	if _, err := pg.Exec(`UPDATE tasks SET profile_snapshot = jsonb_set(profile_snapshot, '{definition,rules,evidence_only}',
- to_jsonb(NOT (profile_snapshot->'definition'->'rules'->>'evidence_only')::boolean)) WHERE id=$1`, task.ID); err != nil {
+ to_jsonb(NOT COALESCE((profile_snapshot->'definition'->'rules'->>'evidence_only')::boolean, false))) WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	third, err := refreshTask(pg, task.ID)

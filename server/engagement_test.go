@@ -189,9 +189,32 @@ func TestEngagementModesEndpoints(t *testing.T) {
 	if mode = decodeTo[engagementModeDTO](t, raw); !strings.Contains(mode.Brief, "目标自己泄露的源码") {
 		t.Fatalf("红队档的简报应带上泄露源码那条：%.200q", mode.Brief)
 	}
-	_, raw = f.do("GET", "/api/engagement/modes/ctf", "")
-	if mode = decodeTo[engagementModeDTO](t, raw); mode.Profile != "redteam" || mode.Route == "" || !mode.SeedFirstIntent {
-		t.Fatalf("ctf：profile=%s route=%q seed_first_intent=%v", mode.Profile, mode.Route, mode.SeedFirstIntent)
+	// CTF 竞赛绑通用档；automation 段按线上格式下发（建任务页的覆盖度复选框读的就是这两个键），
+	// 没写这一段的模式（src）不下发这两个键——缺省就是全开。
+	for key, wantCTF := range map[string]bool{"ctf": true, "src": false} {
+		_, raw = f.do("GET", "/api/engagement/modes/"+key, "")
+		mode = decodeTo[engagementModeDTO](t, raw)
+		var wire struct {
+			Automation struct {
+				Coverage   *bool `json:"coverage"`
+				AutoReview *bool `json:"auto_review"`
+			} `json:"automation"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatalf("%s：响应不是 JSON：%v", key, err)
+		}
+		if wantCTF {
+			if mode.Profile != "general" || mode.Route == "" || !mode.SeedFirstIntent {
+				t.Fatalf("ctf：profile=%s route=%q seed_first_intent=%v", mode.Profile, mode.Route, mode.SeedFirstIntent)
+			}
+			if wire.Automation.Coverage == nil || *wire.Automation.Coverage || wire.Automation.AutoReview == nil || *wire.Automation.AutoReview {
+				t.Fatalf("ctf 的 automation 应是 coverage=false、auto_review=false：%s", raw)
+			}
+			continue
+		}
+		if wire.Automation.Coverage != nil || wire.Automation.AutoReview != nil {
+			t.Fatalf("%s 没写 automation，不该下发这两个键：%s", key, raw)
+		}
 	}
 
 	for path, want := range map[string]int{
@@ -264,8 +287,9 @@ func TestCreateTaskEngagementMode(t *testing.T) {
 	}
 
 	// 模式约定了默认下发种子意图（ctf）、又没定义第一步：走默认的「完成任务目标」，描述里不带简报。
+	// CTF 竞赛 2026-12-10 起绑通用档（老大定：能力边界全开）。
 	dto = f.createTask(t, `{"description":"https://engagement-ctf.example.test","goal":"拿 flag","engagement_mode":"ctf"}`)
-	if dto.Profile != "redteam" {
+	if dto.Profile != "general" {
 		t.Fatalf("ctf 默认档位：%q", dto.Profile)
 	}
 	if summaries := intentSummaries(t, f, taskID(dto)); len(summaries) != 1 ||
@@ -493,8 +517,29 @@ func TestInheritEngagement(t *testing.T) {
 	// 父任务没绑模式、或根本没有父任务：什么都不改。
 	for _, unbound := range []*Task{nil, {ID: "1"}} {
 		opts = db.TaskCreateOptions{}
-		if got := inheritEngagement(unbound, "子任务描述", &opts); got != "子任务描述" || opts.EngagementMode != "" || len(opts.Constraints) != 0 {
+		if got := inheritEngagement(unbound, "子任务描述", &opts); got != "子任务描述" || opts.EngagementMode != "" || len(opts.Constraints) != 0 ||
+			opts.CoverageEnabled != nil {
 			t.Fatalf("不该继承：%q %+v", got, opts)
 		}
+	}
+
+	// 自动化默认值也跟着模式：CTF 竞赛不算资产覆盖度。调用方明说了的保留。
+	ctf, _ := engagementModes().Get("ctf")
+	parent, err = f.m.CreateTaskWithOptions("https://engagement-parent.example.test", "goal",
+		db.TaskCreateOptions{EngagementMode: "ctf", Constraints: modeDenyConstraints(ctf)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ownTask(taskNumber(parent))
+	opts = db.TaskCreateOptions{}
+	inheritEngagement(parent, "子任务描述", &opts)
+	if opts.CoverageEnabled == nil || *opts.CoverageEnabled {
+		t.Fatalf("CTF 模式的子任务应沿用「不算覆盖度」：%+v", opts.CoverageEnabled)
+	}
+	yes := true
+	opts = db.TaskCreateOptions{CoverageEnabled: &yes}
+	inheritEngagement(parent, "子任务描述", &opts)
+	if opts.CoverageEnabled == nil || !*opts.CoverageEnabled {
+		t.Fatalf("调用方明说了的覆盖度开关不该被改：%+v", opts.CoverageEnabled)
 	}
 }

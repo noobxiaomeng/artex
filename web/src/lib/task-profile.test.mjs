@@ -34,21 +34,34 @@ test("档位的名字不带「模式」：「模式」只留给作战模式", ()
   }
 });
 
-test("通用档不带 SRC 挖掘打法库，SRC 档带：卡片要与后端的禁用表一致", () => {
-  // 2026-12-04 老大定：clown-src 只在 SRC 档可见（taskprofile/general.yaml 的 disabled_skills）。这里读不到后端的 yaml，
-  // 只能在卡片文案上钉：谁改了禁用表却没改卡片，这条提醒他同步。
+test("通用档与 SRC 档都带 SRC 挖掘打法库：卡片要与后端的禁用表一致", () => {
+  // 2026-12-10 老大定：通用档的能力边界全部放开，clown-src 回到通用档可见（taskprofile/general.yaml 的 disabled_skills
+  // 清空；2026-12-04 曾只在 SRC 档可见，红队档照旧禁）。这里读不到后端的 yaml，只能在卡片文案上钉：
+  // 谁改了禁用表却没改卡片，这条提醒他同步。
   const card = (key) => PROFILE_CARDS.find((c) => c.key === key);
-  assert.ok(card("general").lines.includes("不带 SRC 挖掘打法库（clown-src）"));
+  assert.ok(card("general").lines.includes("带 SRC 挖掘打法库（clown-src）"));
   assert.ok(card("src").lines.includes("带 SRC 挖掘打法库（clown-src）"));
 });
 
-test("通用与 SRC 的卡片写明「只取证、不深入」，红队没有这一条", () => {
+test("只有 SRC 的卡片写明「只取证、不深入」，通用与红队没有这一条", () => {
   const card = (key) => PROFILE_CARDS.find((c) => c.key === key);
   const mentions = (key) => card(key).lines.some((line) => line.includes("只取证、不深入"));
-  // 通用 / SRC 档启用了只取证规则类（taskprofile/*.yaml 的 rules.evidence_only），卡片要与后端一致。
-  assert.equal(mentions("general"), true);
+  // 通用档 2026-12-10 起不再启用只取证规则类（taskprofile/general.yaml 的 rules.evidence_only: false）；
+  // SRC 档照旧启用。卡片要与后端一致。
+  assert.equal(mentions("general"), false);
   assert.equal(mentions("src"), true);
   assert.equal(mentions("redteam"), false);
+});
+
+test("通用档卡片写明能力边界已放开：利用类 PoC 可见、审批自动放行", () => {
+  // 对应 taskprofile/general.yaml 的 poc.visible_categories（含 exploit）与 approval（1 秒 / allow）。
+  const card = (key) => PROFILE_CARDS.find((c) => c.key === key);
+  assert.ok(card("general").lines.includes("利用类 PoC 可见"));
+  // 写 PoC 库的那条审批（防借对话往共享库投毒）不吃档位的 1 秒放行，卡片要写明这个例外。
+  assert.ok(card("general").lines.includes("任务里的审批 1 秒自动放行（写 PoC 库除外）"));
+  for (const key of ["src", "redteam"]) {
+    assert.equal(card(key).lines.includes("利用类 PoC 可见"), false, `${key} 档不该照抄通用档的这一条`);
+  }
 });
 
 test("空档位显示通用档的名字，未知档位原样返回", () => {

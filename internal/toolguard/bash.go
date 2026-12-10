@@ -16,20 +16,37 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// bashWindowsToolDefaultsNote tells the model what the platform sets in the
+// shell it starts (agent/toolenv.go): the defaults save it the -X utf8 prefix,
+// and they change how a script has to read the output of native commands.
+const bashWindowsToolDefaultsNote = " The shell environment on this host already sets PYTHONUTF8=1 and PYTHONIOENCODING=utf-8 (no -X utf8 needed): Python reads files and pipes as UTF-8." +
+	" The output of native Windows commands (ipconfig, net, tasklist, reg, systeminfo) is GBK — decode it with encoding='gbk' or errors='replace', or work on bytes." +
+	" curl uses the platform's .curlrc through CURL_HOME; curl certificates behind the proxy are checked on a best-effort basis."
+
 // NewBash keeps the SDK permission floor but runs commands through ARTEX's guard.
 func NewBash() actool.CoreTool {
 	base := actool.NewBash()
 	schema := maps.Clone(base.InputSchema())
 	props := maps.Clone(schema["properties"].(map[string]any))
 	if _, ok := props["run_in_background"]; ok {
-		props["run_in_background"] = map[string]any{"type": "boolean", "description": "Run asynchronously; read output with TaskOutput and stop it with TaskStop. The same memory and time limits apply."}
+		// The bound is in the description because it is not the per-command one: without it
+		// a listener asked for with run_in_background would be assumed to die in two minutes.
+		props["run_in_background"] = map[string]any{"type": "boolean", "description": fmt.Sprintf(
+			"Run asynchronously; read output with TaskOutput and stop it with TaskStop. Use this for anything meant to keep running (a server, a listener, a long run) "+
+				"and make that process the command itself: a background task lives up to %s unless timeout_ms says less, ends with the current session, "+
+				"and the same memory limit applies. A process a command leaves behind is normally ended with that command (`cmd &` inside a background task included).",
+			FromEnv().ResolveBackgroundTimeout(0))}
 	}
 	props["timeout_ms"] = map[string]any{"type": "integer", "description": "Command timeout in milliseconds (operator-configured default, normally 120000)."}
 	schema["properties"] = props
+	prompt := strings.Replace(base.Prompt(), "A timeout (default 120s, max 600s) applies.", "Commands are terminated at their timeout instead of moving to the background.", 1)
+	if runtime.GOOS == "windows" {
+		prompt += bashWindowsToolDefaultsNote
+	}
 	return actool.Build(actool.Spec{
 		Name:        base.Name(),
 		Description: base.Description(),
-		Prompt:      strings.Replace(base.Prompt(), "A timeout (default 120s, max 600s) applies.", "Commands are terminated at their timeout instead of moving to the background.", 1),
+		Prompt:      prompt,
 		Schema:      schema,
 		ReadOnly:    base.IsReadOnly,
 		Concurrent:  base.IsConcurrencySafe,
@@ -57,14 +74,14 @@ func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolC
 		return actool.Errorf(dec.Message), nil
 	}
 	cfg := FromEnv()
-	timeout := cfg.ResolveTimeout(in.TimeoutMS)
 	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
-		return runGuardedBashSandbox(ctx, mgr, tc, cfg, in.Command, timeout, in.RunInBackground)
+		return runGuardedBashSandbox(ctx, mgr, tc, cfg, in.Command, in.TimeoutMS, in.RunInBackground)
 	}
-	if in.RunInBackground && tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() {
-		return runGuardedBashBackground(tc, cfg, in.Command, timeout)
+	if runsInBackground(in.RunInBackground, tc) {
+		// A background task is how a process outlives one command: it gets a bound of its own.
+		return runGuardedBashBackground(tc, cfg, in.Command, cfg.ResolveBackgroundTimeout(in.TimeoutMS))
 	}
-
+	timeout := cfg.ResolveTimeout(in.TimeoutMS)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -92,6 +109,11 @@ func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolC
 	if ctx.Err() != nil {
 		return actool.Errorf("Error: " + ctx.Err().Error()), nil
 	}
+	// The command is over and took its leftovers with it; say so, or a missing
+	// daemon reads as "the service did not start" and another one gets launched.
+	if left := res.Reclaimed; left > 0 {
+		out += fmt.Sprintf("\n\n[ended %d background process(es) this command left behind; to keep a process running, start it as its own command with run_in_background]", left)
+	}
 	if res.Err != nil {
 		if res.ExitCode >= 0 {
 			if strings.TrimSpace(out) == "" {
@@ -107,13 +129,6 @@ func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolC
 	return actool.Text(out), nil
 }
 
-func platformShellCmd() (string, []string) {
-	if runtime.GOOS == "windows" {
-		return "powershell", []string{"-NoProfile", "-NonInteractive", "-Command"}
-	}
-	return "bash", []string{"-c"}
-}
-
 func mergedEnv(base, extra []string) []string {
 	if base == nil {
 		base = os.Environ()
@@ -125,7 +140,15 @@ func timeoutNote(limit time.Duration) string {
 	return fmt.Sprintf("\n\n[command timed out (configured limit %s)]", limit)
 }
 
-func runGuardedBashSandbox(ctx context.Context, mgr *sandbox.Manager, tc *actool.ToolContext, cfg Config, command string, timeout time.Duration, background bool) (actool.Result, error) {
+// runsInBackground reports whether a run_in_background request really becomes
+// a background task: background tasks are enabled and the caller has a task
+// manager. Otherwise the command runs in the foreground, with the per-command
+// bound.
+func runsInBackground(requested bool, tc *actool.ToolContext) bool {
+	return requested && tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled()
+}
+
+func runGuardedBashSandbox(ctx context.Context, mgr *sandbox.Manager, tc *actool.ToolContext, cfg Config, command string, requestedMS int, background bool) (actool.Result, error) {
 	target, ok := sandbox.TargetFrom(ctx)
 	ephemeral := false
 	if !ok {
@@ -141,9 +164,10 @@ func runGuardedBashSandbox(ctx context.Context, mgr *sandbox.Manager, tc *actool
 	if tc != nil && tc.WorkingDir != "" {
 		containerWorkDir = sandbox.HostToContainerPath(mgr.Config().LocalRootFor(target), tc.WorkingDir)
 	}
-	if background && !ephemeral && tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() {
-		return runGuardedBashBackgroundSandbox(tc, mgr, target, containerWorkDir, cfg, command, timeout)
+	if background && !ephemeral && runsInBackground(background, tc) {
+		return runGuardedBashBackgroundSandbox(tc, mgr, target, containerWorkDir, cfg, command, cfg.ResolveBackgroundTimeout(requestedMS))
 	}
+	timeout := cfg.ResolveTimeout(requestedMS)
 	var extraEnv []string
 	if tc != nil && len(tc.Env) > 0 {
 		extraEnv = append(extraEnv, tc.Env...)

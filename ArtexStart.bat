@@ -8,6 +8,8 @@ set "ARTEXDIR=E:\ARTEX"
 set "LOGDIR=E:\artex-logs"
 set "SVC=postgres-e"
 set "URL=http://127.0.0.1:8787"
+rem LLM stream idle timeout in seconds (SDK default 60; through the relay the first token often waits longer).
+set "ARTEX_LLM_SSE_IDLE_SECONDS=180"
 
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 

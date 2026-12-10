@@ -193,6 +193,7 @@ const defaultJudge = (): JudgeConfig => ({
   retry_count: 3,
   retry_interval_ms: 1000,
   fail_action: "ask",
+  task_fail_action: "allow",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
   incomplete_script_action: "model",
@@ -419,6 +420,9 @@ function JudgeCard() {
             <CardContent className="space-y-5 p-4">
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"><UIText message="screen.4d16c070ebe97f" /></p>
+                <p className="text-muted-foreground text-xs">
+                  <UIText message="supplement.judgeScopeNote" />
+                </p>
                 <Field label="判定方式">
                   <Select value={judgeModeOf(cfg.mode)} onValueChange={(v) => patch({ mode: v as JudgeConfig["mode"] })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -551,6 +555,25 @@ function JudgeCard() {
                   </Select>
                   <p className="text-muted-foreground text-xs">
                     {closedJudge ? "闭式问句下不生效：模型失败、回答不合规、参数超上限一律转人工" : "重试耗尽后按这里选择的动作处理"}
+                  </p>
+                </Field>
+                <Field label={ui("supplement.judgeTaskFailAction")}>
+                  <Select
+                    value={cfg.task_fail_action ?? "allow"}
+                    disabled={closedJudge}
+                    onValueChange={(v) => patch({ task_fail_action: v as JudgeConfig["task_fail_action"] })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="allow">{ui("screen.561817f0252936")}</SelectItem>
+                      <SelectItem value="ask">{ui("screen.1b1bd81c56e340")}</SelectItem>
+                      <SelectItem value="deny">{ui("screen.bf33347e3c8572")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-muted-foreground text-xs">
+                    <UIText message="supplement.judgeTaskFailActionHint" />
                   </p>
                 </Field>
                 <Field label={ui("screen.6a2e493b857f70")}>

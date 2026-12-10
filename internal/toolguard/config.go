@@ -14,27 +14,35 @@ import (
 const (
 	EnvToolMemoryLimitMB = "ARTEX_TOOL_MEMORY_LIMIT_MB"
 	EnvToolTimeoutS      = "ARTEX_TOOL_TIMEOUT_S"
-	EnvToolPidsLimit     = "ARTEX_TOOL_PIDS_LIMIT"
-	EnvToolCgroupParent  = "ARTEX_TOOL_CGROUP_PARENT"
+	// EnvToolBackgroundTimeoutS is the default and the upper bound for commands
+	// started with run_in_background (a listener, a long run), independent of the
+	// per-command bounds: on Windows a background task is the only process that
+	// outlives its command — a foreground command ends what it leaves behind
+	// (see proc_windows.go).
+	EnvToolBackgroundTimeoutS = "ARTEX_TOOL_BACKGROUND_TIMEOUT_S"
+	EnvToolPidsLimit          = "ARTEX_TOOL_PIDS_LIMIT"
+	EnvToolCgroupParent       = "ARTEX_TOOL_CGROUP_PARENT"
 
-	DefaultToolMemoryLimitMB = 2048
-	DefaultToolTimeoutS      = 120
-	DefaultMaxToolTimeoutS   = 600
-	DefaultToolPidsLimit     = 256
-	DefaultPollInterval      = 200 * time.Millisecond
-	DefaultGrace             = 1 * time.Second
-	DefaultMaxOutputBytes    = 50 << 20 // 50 MiB, matching norma's background task cap
+	DefaultToolMemoryLimitMB  = 2048
+	DefaultToolTimeoutS       = 120
+	DefaultMaxToolTimeoutS    = 600
+	DefaultBackgroundTimeoutS = 3600
+	DefaultToolPidsLimit      = 256
+	DefaultPollInterval       = 200 * time.Millisecond
+	DefaultGrace              = 1 * time.Second
+	DefaultMaxOutputBytes     = 50 << 20 // 50 MiB, matching norma's background task cap
 )
 
 // Config controls per-command resource guards.
 type Config struct {
-	MemoryLimitMB  int           // 0 disables per-command memory guard
-	Timeout        time.Duration // default command timeout
-	MaxTimeout     time.Duration // upper bound for per-call timeout_ms
-	PidsLimit      int           // 0 disables per-command cgroup pids.max
-	PollInterval   time.Duration // RSS watchdog poll cadence
-	Grace          time.Duration // sustained over-limit duration before kill (spikes >=1.25x kill immediately)
-	MaxOutputBytes int           // hard cap on captured combined stdout+stderr
+	MemoryLimitMB     int           // 0 disables per-command memory guard
+	Timeout           time.Duration // default command timeout
+	MaxTimeout        time.Duration // upper bound for per-call timeout_ms
+	BackgroundTimeout time.Duration // default and upper bound for run_in_background commands
+	PidsLimit         int           // 0 disables per-command cgroup pids.max
+	PollInterval      time.Duration // RSS watchdog poll cadence
+	Grace             time.Duration // sustained over-limit duration before kill (spikes >=1.25x kill immediately)
+	MaxOutputBytes    int           // hard cap on captured combined stdout+stderr
 }
 
 // FromEnv reads the active guard configuration from environment variables,
@@ -54,14 +62,19 @@ func FromEnv() Config {
 	if timeoutS > maxTimeoutS {
 		maxTimeoutS = timeoutS
 	}
+	backgroundS := parsePositiveInt(os.Getenv(EnvToolBackgroundTimeoutS), DefaultBackgroundTimeoutS)
+	if int64(backgroundS) > math.MaxInt64/int64(time.Second) {
+		backgroundS = DefaultBackgroundTimeoutS
+	}
 	return Config{
-		MemoryLimitMB:  memMB,
-		Timeout:        time.Duration(timeoutS) * time.Second,
-		MaxTimeout:     time.Duration(maxTimeoutS) * time.Second,
-		PidsLimit:      pids,
-		PollInterval:   DefaultPollInterval,
-		Grace:          DefaultGrace,
-		MaxOutputBytes: DefaultMaxOutputBytes,
+		MemoryLimitMB:     memMB,
+		Timeout:           time.Duration(timeoutS) * time.Second,
+		MaxTimeout:        time.Duration(maxTimeoutS) * time.Second,
+		BackgroundTimeout: time.Duration(backgroundS) * time.Second,
+		PidsLimit:         pids,
+		PollInterval:      DefaultPollInterval,
+		Grace:             DefaultGrace,
+		MaxOutputBytes:    DefaultMaxOutputBytes,
 	}
 }
 
@@ -74,6 +87,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxTimeout < DefaultMaxToolTimeoutS*time.Second {
 		c.MaxTimeout = DefaultMaxToolTimeoutS * time.Second
+	}
+	if c.BackgroundTimeout <= 0 {
+		c.BackgroundTimeout = DefaultBackgroundTimeoutS * time.Second
 	}
 	if c.PollInterval <= 0 {
 		c.PollInterval = DefaultPollInterval
@@ -109,6 +125,16 @@ func (c Config) ResolveTimeout(requestedMS int) time.Duration {
 	return time.Duration(requestedMS) * time.Millisecond
 }
 
+// ResolveBackgroundTimeout is ResolveTimeout for a command started with
+// run_in_background: the background bound is both the default and the cap.
+func (c Config) ResolveBackgroundTimeout(requestedMS int) time.Duration {
+	c = c.withDefaults()
+	if requestedMS <= 0 || int64(requestedMS) > int64(c.BackgroundTimeout/time.Millisecond) {
+		return c.BackgroundTimeout
+	}
+	return time.Duration(requestedMS) * time.Millisecond
+}
+
 // RSSWatchdogAvailable reports whether sampled per-command memory enforcement is enabled.
 func (c Config) RSSWatchdogAvailable() bool { return c.MemoryLimitBytes() > 0 && watchdogAvailable() }
 
@@ -123,8 +149,8 @@ func (c Config) Summary() string {
 	if c.PidsLimit > 0 {
 		pids = strconv.Itoa(c.PidsLimit)
 	}
-	return fmt.Sprintf("memory=%s timeout=%ds pids=%s (cgroup_v2=%t, rss_watchdog=%t)",
-		mem, int(c.Timeout/time.Second), pids, CgroupV2Available(), c.RSSWatchdogAvailable())
+	return fmt.Sprintf("memory=%s timeout=%ds pids=%s (cgroup_v2=%t, rss_watchdog=%t, background_timeout=%s)",
+		mem, int(c.Timeout/time.Second), pids, CgroupV2Available(), c.RSSWatchdogAvailable(), c.BackgroundTimeout)
 }
 
 func parseNonNegLimit(raw string, def int) int {

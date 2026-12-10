@@ -7,7 +7,14 @@ category: lab
 entry_box: black
 target_box: hybrid
 exposure: aggressive
-profile: redteam
+# 2026-12-10 老大定（任务 #30 复盘 R1）：CTF 竞赛绑通用档——能力边界全开。此前绑红队档，而红队档的
+# 「范围外出界走审批、目标侧破坏走审批、600 秒没人答就拒」在无人值守的竞赛里只会把任务卡住。
+profile: general
+# 平台自动化动作的取舍（不写 = 全开）。竞赛里 flag 判对就是结论：不算资产覆盖度（也就不催覆盖），
+# 发现登记后不起复测复核、不按发现 / 目标触发报告会话——这些会话只会占席位（任务 #30 复盘 R9 / R10）。
+automation:
+  coverage: false
+  auto_review: false
 fit:
 - CTF 赛事解题
 - 靶场练习
@@ -24,11 +31,18 @@ deliverables:
 default_goal: 在最短时间内拿到 flag，并整理可复现的解题思路。
 default_description: CTF 解题：目标靶场 / 题目说明如下，拿到 flag 即可。
 seed_first_intent: true
+# 执行纪律（2026-12-10 老大定，任务 #30 复盘 R4 / R8 / R10）。任务 #30 的席位大半耗在等席位、反复接棒与
+# 被误杀的意图上：这里把「怎么派、何时换题、什么时候才 kill」写死进作战简报，planner 每一轮都看得到。
+execution_notes:
+- text: 题目不止一道时，先拉题目清单并按分值从高到低排序；首批只派「并发上限」条单题意图，不要派等待席位的意图——等席位的意图只会空占规划轮次与上下文，轮到它时题面的情况早就变了。
+- text: 一条意图只做一道题。通关、确认做不出，或连续 45 分钟没有实质进展，就关闭题目容器换下一题；同一题最多接棒两次，不要无限重派。
+- text: flag 判对就立刻用 report_finding 记录并关闭题目容器，不在一道题上继续打磨；writeup 放到最后统一整理。
+- text: kill_work 只用于确实跑偏的意图；在跑的意图即使已经输出文字，也可能还在收尾或写回，动手之前先看 get_task_worker_trace，不要凭一句输出就判定它已经结束。
 stages:
 - id: ctf-recon
   name: 情报收集
   short: 情报
-  intent: 快速判定题型与入口：Web / Pwn / 逆向 / 杂项。
+  intent: 先拉题目清单并按分值排序，再快速判定各题题型与入口：Web / Pwn / 逆向 / 杂项。
   box: black
   actions:
   - 端口与路径探测
@@ -59,12 +73,13 @@ stages:
   - flag
   - 利用脚本
   gates:
+  # 只能人工确认（2026-12-10 起）：此前是「有一个已确认的发现就算」，第一个 flag 一到手阶段就翻到 Writeup。
+  # 无人值守时没人确认，任务就一直留在「利用」继续解题；要收尾由人点确认。
   - id: ctf-exploit-flag
-    label: flag 已获取
+    label: 解题结束（人工确认）
     kind: evidence
-    manual: false
-    when: "confirmed > 0 || goals_met > 0"
-    criterion: 拿到符合格式的 flag 并完成校验。
+    manual: true
+    criterion: 由人确认比赛结束或不再继续解题后才进入 Writeup；拿到第一个 flag 不算。
 - id: ctf-writeup
   name: Writeup
   short: 复盘

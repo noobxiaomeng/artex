@@ -66,6 +66,56 @@ func TestJudgeConfigIncompleteScriptDefaultAndOverride(t *testing.T) {
 	}
 }
 
+// TestJudgeConfigTaskFailActionDefaultAndOverride 任务里判官失败时的动作（2026-12-10 老大定，任务 #30 复盘 R2）：
+// 老客户端不带这一项时按默认的放行存档，非法值 400、已存的值不动。
+func TestJudgeConfigTaskFailActionDefaultAndOverride(t *testing.T) {
+	dsn := dbtest.DSN(t)
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+	assertIsolatedPostgres(t, pg)
+	keys := []string{"llm_judge_task_fail_action"}
+	for _, key := range keys {
+		value, exists, err := pg.GetSetting(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if exists {
+				_, err = pg.Exec(`UPDATE settings SET value=$2 WHERE key=$1`, key, value)
+			} else {
+				_, err = pg.Exec(`DELETE FROM settings WHERE key=$1`, key)
+			}
+			if err != nil {
+				t.Errorf("restore %s: %v", key, err)
+			}
+		})
+	}
+	s := &Server{m: &Manager{pg: pg, interceptor: intercept.New(pg)}}
+	for _, tc := range []struct {
+		option, want string
+		code         int
+	}{
+		{"", "allow", 200},
+		{`,"task_fail_action":"ask"`, "ask", 200},
+		{`,"task_fail_action":"deny"`, "deny", 200},
+		{`,"task_fail_action":"allow"`, "allow", 200},
+		{`,"task_fail_action":"invalid"`, "allow", 400},
+	} {
+		req := httptest.NewRequest("PUT", "/api/intercept/judge-config", strings.NewReader(`{"fail_action":"ask","ask_timeout_action":"deny"`+tc.option+`}`))
+		w := httptest.NewRecorder()
+		s.interceptSetJudgeConfig(w, req)
+		if w.Code != tc.code {
+			t.Fatalf("option=%s status=%d body=%s", tc.option, w.Code, w.Body.String())
+		}
+		if got := s.m.interceptor.GetJudgeConfig().TaskFailAction; got != tc.want {
+			t.Fatalf("option=%s task_fail_action=%s want=%s", tc.option, got, tc.want)
+		}
+	}
+}
+
 func TestJudgeConfigRejectsInvalidRetryBeforeSaving(t *testing.T) {
 	// No manager is needed: invalid input must be rejected before database writes.
 	s := &Server{}

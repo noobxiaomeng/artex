@@ -28,7 +28,9 @@ const (
 	BuiltinV6Priority = 70
 
 	// PocAddApprovalSeconds 是没人审批时等多久，到点按拒绝：没人值守的任务不会永远卡在审批上，
-	// 批准的人也来得及看完正文。通用 / SRC 档没有自己的审批超时，用的就是它；红队档是 600 秒 / 拒绝，相同。
+	// 批准的人也来得及看完正文。SRC 档没有自己的审批超时，用的就是它；红队档是 600 秒 / 拒绝，相同。
+	// 通用档 2026-12-10 起自带 1 秒 / 放行；同日老大定（D3 裁决）这一条也吃档位的超时——
+	// 此前按规则名的豁免（intercept.ApplyProfilePolicy）随之取消。
 	PocAddApprovalSeconds = 600
 )
 

@@ -101,6 +101,12 @@ func (s *Server) autoReviewFinding(findingID int64) {
 		default:
 			return
 		}
+		// 模式声明了「不自动派生会话」的任务（CTF 竞赛）不起自动复核：复核会话占席位，而竞赛里
+		// flag 判对就是结论。
+		if f.TaskID != nil && !s.taskDerivesConversations(*f.TaskID) {
+			log.Printf("[auto-review] finding %d 跳过：任务所用作战模式不自动派生会话", findingID)
+			return
+		}
 		a, err := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
 		if err != nil || a == nil || !a.Enabled {
 			log.Printf("[auto-review] finding %d 跳过：retester agent 未启用", findingID)

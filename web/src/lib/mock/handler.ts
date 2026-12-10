@@ -3298,6 +3298,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       retry_count: 3,
       retry_interval_ms: 1000,
       fail_action: "ask",
+      task_fail_action: "allow",
       ask_timeout_seconds: 300,
       ask_timeout_action: "deny",
       incomplete_script_action: "model",

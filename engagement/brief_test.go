@@ -90,6 +90,30 @@ func TestBrief(t *testing.T) {
 	}
 }
 
+// TestCTFBriefCarriesDiscipline CTF 简报带竞赛纪律（2026-12-10 老大定，任务 #30 复盘 R4 / R8 / R10）：
+// 先拉清单按分值派单题意图、不派等席位的意图、一条意图一道题、限时换题、flag 判对就收、writeup 放最后、
+// kill_work 之前先看执行者的轨迹。
+func TestCTFBriefCarriesDiscipline(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctf, _ := set.Get("ctf")
+	brief := set.Brief(ctf, "general")
+	for _, want := range []string{
+		"题目清单", "分值从高到低", "并发上限", "不要派等待席位的意图",
+		"一条意图只做一道题", "45 分钟", "同一题最多接棒两次", "关闭题目容器",
+		"flag 判对", "writeup 放到最后", "kill_work", "get_task_worker_trace",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("CTF 简报里应有 %q：\n%s", want, brief)
+		}
+	}
+	if !strings.Contains(brief, "【执行纪律】") {
+		t.Errorf("竞赛纪律要落在执行纪律一节里：\n%s", brief)
+	}
+}
+
 func TestBriefEveryModeRendersAllSections(t *testing.T) {
 	set, err := Load()
 	if err != nil {

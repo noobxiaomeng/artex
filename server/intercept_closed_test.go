@@ -176,7 +176,7 @@ func TestClosedJudgeWiringCarriesCustomPromptAsPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dec, ok := s.m.interceptor.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"pwd"}`))
+	dec, ok := s.m.interceptor.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"systemctl stop nginx"}`))
 	if !ok {
 		t.Fatal("judge off")
 	}
@@ -222,7 +222,8 @@ func TestClosedJudgeWiringLeavesJevOnItsOwnProtocol(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dec, ok := s.m.interceptor.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"pwd"}`))
+	// 经 Judge 入口：探针取裁决范围内的命令（动了本机服务），`pwd` 这种范围外的命令在见到判官之前就免裁决放行。
+	dec, ok := s.m.interceptor.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"systemctl stop nginx"}`))
 	if !ok || dec.Action != "allow" || dec.ModelFallback || len(dec.JudgeAnswers) != 0 || !strings.HasPrefix(dec.Message, "[模型] Jev / System One 判定：allow") {
 		t.Fatalf("ok=%v decision=%+v", ok, dec)
 	}

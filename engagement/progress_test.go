@@ -162,7 +162,7 @@ func TestBuiltinGateCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 40 个闸门：32 个有数据条件，其余 8 个只能人工（其中 3 个是审批）。
+	// 40 个闸门：31 个有数据条件，其余 9 个只能人工（其中 3 个是审批）。
 	var withWhen, approval, manualOnly []string
 	for _, m := range set.List() {
 		for _, st := range m.Stages {
@@ -178,14 +178,33 @@ func TestBuiltinGateCoverage(t *testing.T) {
 			}
 		}
 	}
-	if len(withWhen) != 32 {
+	if len(withWhen) != 31 {
 		t.Errorf("有数据条件的闸门：%d %v", len(withWhen), withWhen)
 	}
 	if !reflect.DeepEqual(approval, []string{"src-recon-serial", "ct-mopup-time", "cp-asset-done"}) {
 		t.Errorf("审批闸门：%v", approval)
 	}
-	if !reflect.DeepEqual(manualOnly, []string{"ct-scope-types", "rt-persist-done", "rt-lateral-target", "rt-report-done", "ctf-writeup-done"}) {
+	if !reflect.DeepEqual(manualOnly, []string{"ct-scope-types", "rt-persist-done", "rt-lateral-target", "rt-report-done", "ctf-exploit-flag", "ctf-writeup-done"}) {
 		t.Errorf("只能人工确认的闸门：%v", manualOnly)
+	}
+}
+
+// TestCTFStaysInExploitUntilHumanConfirms 「利用」到「Writeup」只能人工确认（任务 #30 复盘 R9：此前是
+// 「有一个已确认的发现就算」，第一个发现一出阶段就翻到 Writeup）。有已确认的发现也留在「利用」。
+func TestCTFStaysInExploitUntilHumanConfirms(t *testing.T) {
+	ctf := builtinMode(t, "ctf")
+	progress := ctf.Derive(Signals{Facts: 1, Intents: 1, Confirmed: 3, GoalsMet: 1}, nil)
+	if progress.CurrentStage != "ctf-exploit" || progress.AllDone {
+		t.Fatalf("没有人工确认时应留在「利用」：%s all_done=%v", progress.CurrentStage, progress.AllDone)
+	}
+	// manual 必须为真：没有数据条件、又不能人工确认的闸门谁也过不了，状态提示还会把它算成「等数据」的闸门，
+	// 让规划者去追一个追不到的条件。
+	if gate := progress.Stages[1].Gates[0]; gate.ID != "ctf-exploit-flag" || !gate.Manual || gate.Passed || gate.By != ByNone {
+		t.Fatalf("flag 闸门不该被数据条件自动放过，且要能人工确认：%+v", gate)
+	}
+	progress = ctf.Derive(Signals{Facts: 1, Intents: 1, Confirmed: 3}, map[string]bool{"ctf-exploit-flag": true})
+	if progress.CurrentStage != "ctf-writeup" {
+		t.Fatalf("人工确认后应进入 Writeup：%s", progress.CurrentStage)
 	}
 }
 

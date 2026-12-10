@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 
 	"github.com/Autumn-27/artex/db"
@@ -181,8 +182,10 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	if m.proxyCACert != "" && proxyAddr != "" && taskID > 0 {
 		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
 	}
-	bashEnv := proxyEnv(webFetchProxy, m.proxyCACert)
+	baseEnv := shellBaseEnv()
+	bashEnv := localToolEnv(webFetchProxy, m.proxyCACert, m.workDir, runtime.GOOS == "windows")
 	if sandboxActive {
+		// 沙箱里的命令跑在容器里，环境整体换成容器那份：宿主机的工具默认值（toolenv.go）不适用。
 		if proxyAddr != "" && m.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
 			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
 		} else {
@@ -209,9 +212,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		BraveSearchAPIKey:  m.webSearch.BraveKey,
 		TavilySearchAPIKey: m.webSearch.TavilyKey,
 		WebSearchProxy:     m.webSearch.Proxy,
-		BashEnv:            bashEnv,        // Bash 子命令默认走代理+信任 CA
-		BashBaseEnv:        shellBaseEnv(), // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
-		WorkingDir:         mainDir,        // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA，另带本机的工具默认值（见 toolenv.go）
+		BashBaseEnv:        baseEnv, // 不继承平台进程环境里的密钥形状变量（见 shellenv.go）
+		WorkingDir:         mainDir, // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:      cmdOutDir(mainDir),
 		MaxTurns:           m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:         compactionConfig(m.compactionWindow()), // long chats stay within the window

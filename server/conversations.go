@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -649,6 +651,10 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 // 任务行已不存在（sql.ErrNoRows）时档位同样退回「无档位会话」，而不是把合法的历史会话
 // 永久拒掉——流量范围仍限在那个任务上（已在任务集合里的原样保留，不在的并进去）。其余错误
 // 原样返回，由调用方拒绝这一轮。
+//
+// 这一轮的模型用量归哪个任务（withUsageTask）与它能改哪些任务下的发现（withOwnershipTasks）也在这里定：
+// llm_usage 的任务号取自 ctx，会话的 session id 里没有它，不挂的话任务绑定的会话（复测、报告、整理）的调用在用量账本里
+// 归不到任何任务（任务 #30：168 次）；归属校验只按「挂着起跑的任务」收窄，反查到的任务是关联、不是起跑时的绑定。
 func (s *Server) conversationTurnContext(ctx context.Context, c *db.Conversation, taskID int64) (context.Context, error) {
 	if taskID <= 0 {
 		// 人工追问轮没有触发时的任务号。这个会话若绑在任务上（进程内记住的任务集合、
@@ -661,8 +667,9 @@ func (s *Server) conversationTurnContext(ctx context.Context, c *db.Conversation
 			ctx = withTrafficRefusal(ctx, "会话的任务归属读取失败，已拒绝读取流量")
 		case len(tasks) > 0:
 			ctx = withBoundTasks(ctx, tasks)
+			ctx = withUsageTask(ctx, usageTask(0, tasks)) // 绑了几个任务时记在编号最小的那个上：一次调用只能归一个任务
 		}
-		return ctx, nil
+		return withOwnershipTasks(ctx, s.conversationStartedTasks(c)), nil
 	}
 	id := strconv.FormatInt(taskID, 10)
 	t, ok := s.m.Task(id)
@@ -676,14 +683,37 @@ func (s *Server) conversationTurnContext(ctx context.Context, c *db.Conversation
 		log.Printf("[conv %d] 任务 #%d 已不存在，本轮按无档位会话运行", c.ID, taskID)
 		// 档位退回无档位会话，但这一轮仍是为这个任务触发的：流量范围照旧限在它上；
 		// 已在任务集合里（合并运行）就原样保留，不在就并进去，不让首个任务把其余的遮掉。
-		return withBoundTask(ctx, taskID), nil
+		bound := withBoundTask(ctx, taskID)
+		return withUsageTask(withOwnershipTasks(bound, boundTasksFrom(bound)), usageTask(taskID, boundTasksFrom(bound))), nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	// emit 传 nil：会话的审批卡片走 convID 那一支（HandleAsk 里 convID != 0 优先），不往任务
 	// 的探索流里再写一份。任务号与 agent 名会落到审批与裁决记录上，留痕能对上任务。
-	return intercept.WithTaskContext(profileCtx, id, c.AgentKey, nil), nil
+	boundTasks := boundTasksFrom(profileCtx)
+	turnCtx := intercept.WithTaskContext(withOwnershipTasks(profileCtx, append(slices.Clone(boundTasks), taskID)), id, c.AgentKey, nil)
+	return withUsageTask(turnCtx, usageTask(taskID, boundTasks)), nil
+}
+
+// withUsageTask 把这一轮的模型用量记到任务上（llm_usage.task_id 读 ctx 上的任务号）。taskID 不是正数时原样返回。
+func withUsageTask(ctx context.Context, taskID int64) context.Context {
+	if taskID <= 0 {
+		return ctx
+	}
+	return llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
+}
+
+// usageTask picks the one task a run bound to several tasks accounts its model
+// usage to: the smallest task id among them, on the first turn and on follow-up
+// turns alike (a merged queue lists its tasks in queue order, the registry keeps
+// them sorted).
+func usageTask(taskID int64, bound []int64) int64 {
+	tasks := positiveTasks(append(slices.Clone(bound), taskID))
+	if len(tasks) == 0 {
+		return 0
+	}
+	return slices.Min(tasks)
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string, taskID int64) {
@@ -851,6 +881,13 @@ func (s *Server) StartTriggeredRunWithConversation(agentKey, title, message stri
 }
 
 func (s *Server) startTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string, conversationID int64) bool {
+	// 模式声明了「不自动派生会话」的任务（CTF 竞赛）：触发器照常命中，只是这里不入队——这类会话只会
+	// 占席位。要返回 true：调度器把它当成送过，水位照常前移；返回 false 会让每个 tick 重扫同一条事件。
+	// 闸门不放在 startTriggeredRunItem 里：人工补写报告也从那里入队，那是人点的，不受模式限制。
+	if !s.taskDerivesConversations(taskID) {
+		log.Printf("[trigger] %s 触发不入队：任务 %d 所用作战模式不自动派生会话", agentKey, taskID)
+		return true
+	}
 	return s.startTriggeredRunItem(triggeredRun{
 		conversationID: conversationID, agentKey: agentKey, title: title, message: message,
 		taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable,

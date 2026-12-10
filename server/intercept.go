@@ -699,6 +699,15 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "fail_action 必须是 allow、ask 或 deny")
 		return
 	}
+	// 任务里判官失败时的动作：老客户端不带这一项，按默认的放行。
+	switch req.TaskFailAction {
+	case "":
+		req.TaskFailAction = intercept.DefaultJudgeTaskFailAction
+	case "allow", "ask", "deny":
+	default:
+		writeErr(w, 400, "task_fail_action 必须是 allow、ask 或 deny")
+		return
+	}
 	// An absent or empty mode selects the default, freeform.
 	switch req.Mode {
 	case "", intercept.JudgeModeClosed, intercept.JudgeModeFreeform:

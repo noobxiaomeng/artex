@@ -2,12 +2,16 @@ package toolguard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +22,27 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// backgroundTrampoline is the one line the task manager's shell runs. The
+// manager launches it with the SDK's shell for this platform — Git Bash on
+// Windows by default, PowerShell under ARTEX_SHELL=powershell — so its
+// spelling has to follow that shell. Task #30 shipped the PowerShell spelling
+// to bash, and run_in_background could not work on Windows at all.
+func backgroundTrampoline(shell string, flags []string) string {
+	if powerShellLaunch(shell, flags) {
+		return `& $env:` + backgroundExe + ` '` + backgroundArg + `'; exit $LASTEXITCODE`
+	}
+	return `exec "$` + backgroundExe + `" ` + backgroundArg
+}
+
+// powerShellLaunch reports whether this shell is handed the command through
+// PowerShell's -Command (pwsh launches as powershell too).
+func powerShellLaunch(shell string, flags []string) bool {
+	if name := strings.ToLower(filepath.Base(strings.ReplaceAll(shell, `\`, "/"))); name == "pwsh" || strings.HasPrefix(name, "powershell") {
+		return true
+	}
+	return slices.Contains(flags, "-Command")
+}
+
 const (
 	backgroundArg            = "--artex-internal-background-tool"
 	backgroundExe            = "_ARTEX_BG_EXE"
@@ -27,8 +52,31 @@ const (
 	backgroundSandboxScope   = "_ARTEX_BG_SANDBOX_SCOPE"
 	backgroundSandboxOwner   = "_ARTEX_BG_SANDBOX_OWNER"
 	backgroundSandboxWorkDir = "_ARTEX_BG_SANDBOX_WORKDIR"
+	backgroundShell          = "_ARTEX_BG_SHELL"
+	backgroundShellFlags     = "_ARTEX_BG_SHELL_FLAGS"
 	outputLimitNote          = "\n\n[output truncated at capture limit]"
 )
+
+// backgroundShellEnv tells the helper which shell to run the command with. The
+// helper is started with the session's allow-listed base environment, which
+// does not carry ARTEX_SHELL / ARTEX_BASH, so it cannot ask actool.ShellCommand
+// itself and would fall back to the default shell.
+func backgroundShellEnv(shell string, flags []string) []string {
+	encoded, _ := json.Marshal(flags)
+	return []string{backgroundShell + "=" + shell, backgroundShellFlags + "=" + string(encoded)}
+}
+
+// helperShell is the shell the starting process selected, as passed by
+// backgroundShellEnv; it falls back to the SDK's choice when the variables are
+// missing or unreadable.
+func helperShell(fallbackShell string, fallbackFlags []string) (string, []string) {
+	shell := os.Getenv(backgroundShell)
+	var flags []string
+	if shell == "" || json.Unmarshal([]byte(os.Getenv(backgroundShellFlags)), &flags) != nil {
+		return fallbackShell, fallbackFlags
+	}
+	return shell, flags
+}
 
 // The SDK's task manager only accepts a shell command, not an exec hook. Its
 // shell execs this binary in a lightweight helper mode, keeping the manager's
@@ -46,14 +94,13 @@ func runGuardedBashBackground(tc *actool.ToolContext, cfg Config, command string
 	}
 	env := append([]string{}, tc.Env...)
 	// Pass the command as data, not shell syntax in the trampoline.
+	shell, flags := actool.ShellCommand()
 	env = append(env, backgroundExe+"="+exe, backgroundCommand+"="+command,
 		backgroundTimeout+"="+timeout.String(), backgroundCgroup+"="+dir,
 		EnvToolMemoryLimitMB+"="+strconv.Itoa(cfg.MemoryLimitMB),
 		EnvToolPidsLimit+"="+strconv.Itoa(cfg.PidsLimit))
-	trampoline := `exec "$` + backgroundExe + `" ` + backgroundArg
-	if runtime.GOOS == "windows" {
-		trampoline = `& $env:` + backgroundExe + ` '` + backgroundArg + `'; exit $LASTEXITCODE`
-	}
+	env = append(env, backgroundShellEnv(shell, flags)...)
+	trampoline := backgroundTrampoline(shell, flags)
 	desc := strings.TrimSpace(strings.ReplaceAll(command, "\n", " "))
 	if len(desc) > 60 {
 		desc = desc[:57] + "..."
@@ -95,14 +142,22 @@ func BackgroundHelper(args []string) (exitCode int, handled bool) {
 	if len(args) != 1 || args[0] != backgroundArg {
 		return 0, false
 	}
+	// The helper's stderr is the background task's output file, which the model
+	// reads: a log line written here lands on top of every background command's
+	// output. Notes meant for the model are printed to os.Stderr further down.
+	log.SetOutput(io.Discard)
 	command, dir := os.Getenv(backgroundCommand), os.Getenv(backgroundCgroup)
 	timeout, err := time.ParseDuration(os.Getenv(backgroundTimeout))
+	// The shell the starting process selected for the foreground Bash tool: the
+	// command was written for it.
+	shell, flags := helperShell(actool.ShellCommand())
 	sbScope := os.Getenv(backgroundSandboxScope)
 	sbOwner := os.Getenv(backgroundSandboxOwner)
 	sbWorkDir := os.Getenv(backgroundSandboxWorkDir)
 	for _, name := range []string{
 		backgroundExe, backgroundCommand, backgroundTimeout, backgroundCgroup,
 		backgroundSandboxScope, backgroundSandboxOwner, backgroundSandboxWorkDir,
+		backgroundShell, backgroundShellFlags,
 	} {
 		_ = os.Unsetenv(name)
 	}
@@ -117,11 +172,10 @@ func BackgroundHelper(args []string) (exitCode int, handled bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	shell, flags := platformShellCmd()
 	cmd := exec.Command(shell, append(flags, command)...)
 	group := os.Getpid()
 	if runtime.GOOS == "windows" {
-		group = 0 // Windows terminates the process tree by PID, without a Unix group.
+		group = 0 // Windows ends the command's tree when it is over (proc_windows.go); there is no Unix group.
 	}
 	res := run(ctx, cfg, cmd, openCgroupScope(dir), group, os.Stdout)
 	if res.OutputTruncated {
@@ -169,10 +223,8 @@ func runGuardedBashBackgroundSandbox(tc *actool.ToolContext, mgr *sandbox.Manage
 		EnvToolMemoryLimitMB+"="+strconv.Itoa(cfg.MemoryLimitMB),
 		EnvToolPidsLimit+"="+strconv.Itoa(cfg.PidsLimit),
 	)
-	trampoline := `exec "$` + backgroundExe + `" ` + backgroundArg
-	if runtime.GOOS == "windows" {
-		trampoline = `& $env:` + backgroundExe + ` '` + backgroundArg + `'; exit $LASTEXITCODE`
-	}
+	shell, flags := actool.ShellCommand()
+	trampoline := backgroundTrampoline(shell, flags)
 	desc := strings.TrimSpace(strings.ReplaceAll(command, "\n", " "))
 	if len(desc) > 60 {
 		desc = desc[:57] + "..."

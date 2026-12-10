@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -592,13 +593,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.proxyCACert != "" && proxyAddr != "" {
 		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
 	}
-	bashEnv := proxyEnv(webFetchProxy, w.proxyCACert)
+	baseEnv := shellBaseEnv()
+	bashEnv := localToolEnv(webFetchProxy, w.proxyCACert, w.workDir, runtime.GOOS == "windows")
 	if sandboxActive {
 		if proxyAddr != "" && sbMgr.Config().ProxyURL != "" {
 			sysProxyAddr = sbMgr.Config().ProxyURL
 			sysCACert = sandbox.ContainerCACertPath
 		}
 		sysDataDir = sandbox.ContainerWorkDir
+		// 沙箱里的命令跑在容器里，环境整体换成容器那份：宿主机的工具默认值（toolenv.go）不适用。
 		if proxyAddr != "" && w.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
 			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
 		} else {
@@ -685,10 +688,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		BraveSearchAPIKey:  w.webSearch.BraveKey,
 		TavilySearchAPIKey: w.webSearch.TavilyKey,
 		WebSearchProxy:     w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
+		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k），另带本机的工具默认值（见 toolenv.go）。
 		BashEnv: bashEnv,
 		// Bash 子进程从白名单环境出发，不继承平台进程环境里的密钥形状变量（见 shellenv.go）。
-		BashBaseEnv: shellBaseEnv(),
+		BashBaseEnv: baseEnv,
 		WorkingDir:  runDir,
 		MaxTurns:    w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,

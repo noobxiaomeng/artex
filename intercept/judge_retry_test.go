@@ -98,6 +98,10 @@ func TestJudgeRetryConfigDefaultsAndBounds(t *testing.T) {
 	}
 }
 
+// judgeProbeInput 是一条一定会送模型的调用（装软件，在「动本机」清单里）。本文件的重试用例都拿它当探针：
+// 2026-12-10 起判官只判必须判的，`echo ok` 这种范围外的命令不碰模型（见 judge_scope_test.go）。
+const judgeProbeInput = `{"command":"pip install requests"}`
+
 func TestJudgeRetriesBeforeApplyingFailurePolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, failAction, verdict string
@@ -139,7 +143,7 @@ func TestJudgeRetriesBeforeApplyingFailurePolicy(t *testing.T) {
 				}
 				return out, nil
 			})
-			got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"echo ok"}`))
+			got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(judgeProbeInput))
 			if !ok || calls != tc.wantCalls || got.Action != tc.wantAction || got.ModelFallback != tc.wantFallback || got.ProfileID != 42 {
 				t.Fatalf("calls=%d decision=%+v ok=%v", calls, got, ok)
 			}
@@ -194,7 +198,7 @@ func TestJudgeDefaultRetriesAndExplicitDisable(t *testing.T) {
 				calls++
 				return Decision{}, errors.New("failed")
 			})
-			got, _ := i.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"echo ok"}`))
+			got, _ := i.Judge(t.Context(), "Bash", json.RawMessage(judgeProbeInput))
 			if calls != tc.wantCalls || got.Action != "deny" || !got.ModelFallback {
 				t.Fatalf("calls=%d out=%+v", calls, got)
 			}
@@ -301,7 +305,8 @@ func TestJudgeInvalidArgumentsDoNotCallReviewer(t *testing.T) {
 		t.Fatal("invalid input must go straight to human review")
 		return Decision{}, nil
 	})
-	got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{broken`))
+	// WebFetch 整类送模型：入参坏了也没法如实审查，直接转人工。
+	got, ok := i.Judge(t.Context(), "WebFetch", json.RawMessage(`{broken`))
 	if !ok || got.Action != "ask" || !got.ModelFallback {
 		t.Fatalf("out=%+v ok=%v", got, ok)
 	}

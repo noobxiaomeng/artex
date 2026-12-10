@@ -17,6 +17,13 @@ import (
 
 var scriptInterpreter = regexp.MustCompile(`^(python[0-9.]*|bash|sh|zsh|fish|node|nodejs|ruby|perl|php|pwsh|powershell)$`)
 
+// 这两条是「命令本身写得不静态」的抓取问题，与脚本无关：裁决范围（judge_scope.go）靠它们把这类不完整
+// 和「脚本看不全」区分开，所以做成常量，两处用同一份字面量。
+const (
+	problemUnparsable   = "无法静态解析当前 Shell 命令："
+	problemDynamicEntry = "动态命令入口，无法确定是否执行脚本"
+)
+
 type scriptReference struct {
 	path, problem string
 	direct        bool
@@ -67,7 +74,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int) []s
 	}
 	tree, err := syntax.NewParser().Parse(strings.NewReader(command), "review")
 	if err != nil {
-		return []scriptReference{{problem: "无法静态解析当前 Shell 命令：" + err.Error()}}
+		return []scriptReference{{problem: problemUnparsable + err.Error()}}
 	}
 	var refs []scriptReference
 	sourceInputs := map[*syntax.CallExpr]reviewSourceInput{}
@@ -197,7 +204,7 @@ func scriptReferencesBounded(command, dir string, depth int, remaining *int) []s
 		// real entry (it also strips env/sudo/... wrappers) a few lines below.
 		_, staticEntry := staticCommandName(args[0])
 		if !resolved || !staticEntry {
-			refs = append(refs, scriptReference{problem: "动态命令入口，无法确定是否执行脚本"})
+			refs = append(refs, scriptReference{problem: problemDynamicEntry})
 			return true
 		}
 		wrappedArgs := args

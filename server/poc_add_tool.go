@@ -24,7 +24,7 @@ import (
 //     会被跳过），而在拦截层：add_poc 在 intercept 的启用清单里，内置规则判 ask（db/intercept_defaults_v6.go）；
 //   - 入库的条目一律记 source=conversation、未验证——这两项不听调用方的，也没有参数可传，
 //     可信与否由管理员在「PoC 库」页面决定；
-//   - 类别必填，且只能写本档位可见的类别（通用 / SRC 档写不了利用类）；
+//   - 类别必填，且只能写本档位可见的类别（SRC 档写不了利用类；通用档 2026-12-10 起能写）；
 //   - 同名同内容重复保存按身份键更新原条目，人工决定（启用 / 已验证 / 类别）不被改回去（db.UpsertPoc）。
 
 // pocAddMaxContentBytes 是一次最多存多大的正文：一份 PoC 的原文用不着导入的上限（8 MiB）那么大，
@@ -51,7 +51,7 @@ const pocAddDescription = `把一份 PoC 存入本地 PoC 库，之后 search_po
 参数要求：
 - name、content、category 必填。content 是以后 Agent 直接拿到并改造的原文，要完整，不要只写摘要。
 - category 是这份 PoC 做到哪一步：recon（只探测）、verify（验证是否存在，不深入）、exploit（实际利用）；
-  当前档位看不到的类别存不进去（通用 / SRC 档写不了 exploit），不要为了存进去改类别。
+  当前档位看不到的类别存不进去（SRC 档写不了 exploit），不要为了存进去改类别。
 - cve / tags / refs 传数组；product / vuln_type / severity 用于检索过滤。
 
 存进去的条目来源记为 conversation、未验证：是否可信由管理员在「PoC 库」页面决定。同名同内容重复保存会更新原条目。
@@ -189,7 +189,7 @@ func (a pocAddArgs) normalize(ctx context.Context) (poc.Input, error) {
 			poc.CategoryRecon, poc.CategoryVerify, poc.CategoryExploit, a.Category)
 	}
 	if !taskprofile.RuntimeFrom(ctx).PocCategoryVisible(category) {
-		return poc.Input{}, fmt.Errorf("当前档位写不了%s（category=%s）的 PoC，这一类只有红队档能写。"+
+		return poc.Input{}, fmt.Errorf("当前档位写不了%s（category=%s）的 PoC，这一类通用档与红队档能写。"+
 			"不要为了存进去改类别；确实要存请让管理员在「PoC 库」页面录入。", poc.CategoryLabel(category), category)
 	}
 	severity := strings.ToLower(strings.TrimSpace(a.Severity))

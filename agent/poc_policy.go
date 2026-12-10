@@ -54,10 +54,10 @@ func PocMissingHint() string {
 		pocGoWeb("")
 }
 
-// PocHiddenHint 是按编号取到一条本档位看不到的 PoC（通用 / SRC 档取利用类）时的提示：
+// PocHiddenHint 是按编号取到一条本档位看不到的 PoC（SRC 档取利用类）时的提示：
 // 与「没有这个编号」同等对待，名称等元数据一概不给；说清是档位不让看，模型就不会在这上面纠缠。
 func PocHiddenHint() string {
-	return "这条 PoC 不在当前档位可见的类别里（found=false；通用 / SRC 档只看得到测绘类与验证类，利用类只有红队档看得到），" +
+	return "这条 PoC 不在当前档位可见的类别里（found=false；SRC 档只看得到测绘类与验证类，利用类通用档与红队档看得到），" +
 		"不要想办法取它的全文。可以改用 query / cve / product / vuln_type 检索本档位可见的条目，仍没有再" + pocGoWeb("")
 }
 

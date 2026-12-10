@@ -119,7 +119,7 @@ results = await get_alerts(
 3. Unauthorized scanning prohibited
 4. Recommended request rate limiting
 
-## 首用流程
+## 首用流程（随 ARTEX 发行包内置）
 
 ```bash
 cd mcp-servers/fofa_MCP

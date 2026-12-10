@@ -1580,6 +1580,8 @@ export interface JudgeConfig {
   retry_count: number; // 审批失败后的额外重试次数，0 = 不重试
   retry_interval_ms: number; // 审批重试间隔（毫秒），0 = 立即重试
   fail_action: "allow" | "ask" | "deny"; // 模型出错/超时/不可解析时的回退
+  // 任务里（不是对话里）模型出错 / 超时时的回退；旧后端不返回这一项，按后端的默认值「放行」处理。
+  task_fail_action?: "allow" | "ask" | "deny";
   ask_timeout_seconds: number; // 模型判 ask 转人工后的审批等待超时
   ask_timeout_action: "allow" | "deny"; // 审批超时后的默认动作
   incomplete_script_action: "ask" | "model"; // 脚本快照不完整时：人工审查或继续模型审查
@@ -2209,6 +2211,8 @@ export interface EngagementMode {
   route: string;
   /** 会随任务落库的禁止项。 */
   deny_constraints: string[];
+  /** 模式对平台自动化动作的取舍；不写或某一项缺省 = 全开。 */
+  automation?: { coverage?: boolean; auto_review?: boolean };
   /** 按档位生成的作战简报（建任务时拼进任务描述）；只有详情接口带。 */
   brief?: string;
 }

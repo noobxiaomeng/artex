@@ -23,10 +23,11 @@ export interface SwitchDialogModel {
 }
 
 // PROFILE_CARDS 的 name 与 taskprofile/general.yaml、src.yaml、redteam.yaml 的 name 逐字一致；
-// lines 取自设计 §10.6 的三档对照表。「只取证、不深入」一行对应 general.yaml / src.yaml 的
-// rules.evidence_only（红队档不启用），与后端 db/intercept_defaults_v7.go 的七条规则一致。
-// clown-src 两行对应 general.yaml 的 disabled_skills（2026-12-04 定：它是「挖 SRC」才用得上的打法库，
-// 只在 SRC 档可见；取代设计 §10.6 里「通用档技能 = 现有可见集全量」那一条）。
+// lines 取自设计 §10.6 的三档对照表。「只取证、不深入」一行对应 rules.evidence_only（只有 src.yaml 启用），
+// 与后端 db/intercept_defaults_v7.go 的七条规则一致。
+// clown-src 一行对应各 yaml 的 disabled_skills：通用档 2026-12-10 起放开（老大定：能力边界全部放开），
+// SRC 档可见，红队档禁——取代设计 §10.6 里「通用档技能 = 现有可见集全量」那一条（2026-12-04 曾改成通用档禁）。
+// 通用档另外两行对应它的 poc.visible_categories（含 exploit）与 approval（1 秒 / allow）。
 const EVIDENCE_ONLY_LINE = "只取证、不深入：SQL 注入取数、读文件内容、非白名单命令一律拦下，只留指纹与身份探测";
 
 export const PROFILE_CARDS: readonly ProfileCard[] = [
@@ -34,7 +35,13 @@ export const PROFILE_CARDS: readonly ProfileCard[] = [
     key: "general",
     name: "通用",
     summary: "现行标准渗透：全部等级登记并出报告",
-    lines: ["全部等级登记", "范围外地址只记录不拦", "不带 SRC 挖掘打法库（clown-src）", EVIDENCE_ONLY_LINE],
+    lines: [
+      "全部等级登记",
+      "范围外地址只记录不拦",
+      "带 SRC 挖掘打法库（clown-src）",
+      "利用类 PoC 可见",
+      "任务里的审批 1 秒自动放行（写 PoC 库除外）",
+    ],
   },
   {
     key: "src",

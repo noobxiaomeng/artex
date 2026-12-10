@@ -2,8 +2,8 @@
 export const pocUIMessages = {
   "poc.title": ["PoC 库", "PoC library"],
   "poc.description": [
-    "按产品、CVE、漏洞类型、路径片段检索本地库里的 PoC。导入的条目默认启用；同一份素材重复导入是更新，停用与已验证不会被改回去。Agent 的检索工具（search_poc）只取启用中的条目；信息收集、验证与未分类各档位的 Agent 都能检索到，「利用」只有红队档能检索到。Agent 在对话里存进来的条目（来源 conversation、须人工审批）一律未验证；从已确认的漏洞组沉淀的条目（来源 finding）以统一报告为正文、已验证。",
-    "Search the local PoC library by product, CVE, vulnerability type or path fragment. Imported entries are enabled by default; re-importing the same material updates it without re-enabling or clearing verification. search_poc only returns enabled entries: recon, verify and unclassified entries are available in every tier, while exploit entries are restricted to the red-team tier. Entries saved from conversations require approval and remain unverified; entries created from confirmed finding cases use the unified report and are verified.",
+    "按产品、CVE、漏洞类型、路径片段检索本地库里的 PoC。导入的条目默认启用；同一份素材重复导入是更新，停用与已验证不会被改回去。Agent 的检索工具（search_poc）只取启用中的条目；信息收集、验证与未分类各档位的 Agent 都能检索到，「利用」通用档与红队档能检索到、SRC 档检索不到。Agent 在对话里存进来的条目（来源 conversation、须人工审批）一律未验证；从已确认的漏洞组沉淀的条目（来源 finding）以统一报告为正文、已验证。",
+    "Search the local PoC library by product, CVE, vulnerability type or path fragment. Imported entries are enabled by default; re-importing the same material updates it without re-enabling or clearing verification. search_poc only returns enabled entries: recon, verify and unclassified entries are available in every tier, exploit entries are available in the general and red-team tiers and hidden from the SRC tier. Entries saved from conversations require approval and remain unverified; entries created from confirmed finding cases use the unified report and are verified.",
   ],
   "poc.searchIndex": ["检索索引：{{index}}", "Search index: {{index}}"],
   "poc.indexTrigram": ["三元组索引", "Trigram index"],

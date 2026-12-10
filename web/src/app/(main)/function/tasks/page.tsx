@@ -3753,16 +3753,23 @@ function CreateTaskSheet({
       .catch(() => setProxyPool([]));
   }, []);
 
-  // 选了作战模式就把档位 / Worker 数 / 首个意图预填成模式的默认值（之后可以再改）。
+  // 选了作战模式就把档位 / Worker 数 / 首个意图 / 资产覆盖度预填成模式的默认值（之后可以再改）。
   // Worker 数只在模式的下限比当前填的大时抬上去，不把人填的更大的数压小。
+  // 覆盖度看模式的 automation.coverage（CTF 竞赛不算）：请求里这个字段总是显式带的，后端的默认值只兜
+  // 不经这个页面的建任务（API / 脚本）。
   const selectedEngagementMode =
     engagementModes.find((item) => item.key === engagementMode) ?? null;
   React.useEffect(() => {
-    if (!selectedEngagementMode) return;
+    if (!selectedEngagementMode) {
+      // 取消选模式：覆盖度回到默认的开，不停在上一个模式的默认值上（选过 CTF 再取消，覆盖度还是关的）。
+      setCoverageEnabled(true);
+      return;
+    }
     if (isProfileKey(selectedEngagementMode.profile)) {
       setTaskProfile(selectedEngagementMode.profile);
     }
     setSeedFirstIntent(selectedEngagementMode.seed_first_intent);
+    setCoverageEnabled(selectedEngagementMode.automation?.coverage !== false);
     const floor = selectedEngagementMode.min_workers ?? 0;
     setWorkerCount((current) => {
       const filled = Number(current) || 0;

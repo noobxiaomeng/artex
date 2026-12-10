@@ -42,7 +42,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		"llm_judge_enabled", "llm_judge_mode", "llm_judge_profile_id", "llm_judge_prompt",
 		"llm_judge_timeout_seconds", "llm_judge_retry_count", "llm_judge_retry_interval_ms",
 		"llm_judge_fail_action", "llm_judge_ask_timeout_seconds", "llm_judge_ask_timeout_action",
-		"llm_judge_incomplete_script_action", "llm_judge_confidence_threshold",
+		"llm_judge_incomplete_script_action", "llm_judge_confidence_threshold", "llm_judge_task_fail_action",
 	)
 	t.Cleanup(func() { settingsRestore.restore(t) })
 	const probeName = "ContextEvidenceProbe"

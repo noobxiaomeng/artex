@@ -171,7 +171,8 @@ func TestSearchCVEPassesFilters(t *testing.T) {
 	}
 }
 
-// 档位决定 search_cve 向库里要哪些类别的本地 PoC：通用 / SRC 档根本不向库里要利用类（与 search_poc 同一个口径）。
+// 档位决定 search_cve 向库里要哪些类别的本地 PoC：SRC 档根本不向库里要利用类（与 search_poc 同一个口径；
+// 通用档 2026-12-10 起放开）。
 func TestSearchCVEOnlyAsksForProfileVisiblePocs(t *testing.T) {
 	unconfigured := taskprofile.WithRuntime(context.Background(), &taskprofile.Runtime{Key: "general"})
 	tests := []struct {
@@ -181,7 +182,7 @@ func TestSearchCVEOnlyAsksForProfileVisiblePocs(t *testing.T) {
 	}{
 		{name: "没挂档位：不限", ctx: context.Background(), want: nil},
 		{name: "档位没配置类别（3.3 之前的快照）：不限", ctx: unconfigured, want: nil},
-		{name: "通用档", ctx: pocProfileCtx(t, "general"), want: []string{"", "recon", "verify"}},
+		{name: "通用档（利用类也可见）", ctx: pocProfileCtx(t, "general"), want: []string{"", "recon", "verify", "exploit"}},
 		{name: "SRC 档", ctx: pocProfileCtx(t, "src"), want: []string{"", "recon", "verify"}},
 		{name: "红队档", ctx: pocProfileCtx(t, "redteam"), want: []string{"", "recon", "verify", "exploit"}},
 	}

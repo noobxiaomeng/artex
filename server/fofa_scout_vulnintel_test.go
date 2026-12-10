@@ -21,7 +21,7 @@ import (
 // tomcat 四条——7005（CVSS 10.0、在野利用）、7001（9.8、在野利用）、7003（7.5）、7002（5.3）；nginx 一条 7004（8.1）。
 var viScoutCVEIDs = []string{"CVE-2099-7001", "CVE-2099-7002", "CVE-2099-7003", "CVE-2099-7004", "CVE-2099-7005"}
 
-// viScoutPocKeys 是每个用例都会写进本地 PoC 库的两条：7001 的验证类（各档位都看得到）、7005 的利用类（只有红队档看得到）。
+// viScoutPocKeys 是每个用例都会写进本地 PoC 库的两条：7001 的验证类（各档位都看得到）、7005 的利用类（SRC 档看不到）。
 var viScoutPocKeys = []string{"vi-scout-tomcat-ajp", "vi-scout-tomcat-rce"}
 
 func viScoutSeed(t *testing.T, m *Manager) {
@@ -237,7 +237,8 @@ func TestLinkScoutVulns(t *testing.T) {
 	}
 
 	t.Run("按产品列出先看的 CVE（在野利用的在前、其次 CVSS 高的），带可见的本地 PoC，挂在意图下", func(t *testing.T) {
-		f, fact := run(t, "general", []string{"Apache-Tomcat"}, []string{"nginx/1.25.3"})
+		// SRC 档看不到利用类的本地 PoC；通用档 2026-12-10 起看得到，见下一个用例。
+		f, fact := run(t, "src", []string{"Apache-Tomcat"}, []string{"nginx/1.25.3"})
 		if fact.Kind != db.KindFact || fact.Origin != FofaScoutAgentKey || fact.State != "confirmed" {
 			t.Fatalf("事实的形态不对：kind=%s origin=%s state=%s", fact.Kind, fact.Origin, fact.State)
 		}
@@ -266,7 +267,7 @@ func TestLinkScoutVulns(t *testing.T) {
 			}
 		}
 		if strings.Contains(text, "Tomcat RCE 利用") {
-			t.Errorf("通用档看不到利用类，事实里不该列它：\n%s", text)
+			t.Errorf("SRC 档看不到利用类，事实里不该列它：\n%s", text)
 		}
 		link, ok := payload["vuln_intel_link"].(map[string]any)
 		if !ok || link["intent_id"] != float64(f.intent.ID) {
@@ -362,6 +363,23 @@ func TestLinkScoutVulns(t *testing.T) {
 
 // TestRunIntentLinksScoutVulns 走真实的 runIntent：worker 经 insert_assets 登记了带指纹的资产、正常收尾之后，
 // 事实已经挂在意图下——钩子接在收尾路径上，而不是只在某个入口被人调用。
+// TestLinkScoutVulnsGeneralSeesExploitPocs 通用档 2026-12-10 起看得到利用类的本地 PoC（此前只有红队档看得到）。
+// 单独成一条用例：夹具的种子按内容认条目，同一条用例里换档再建一次夹具会撞「已存在」。
+func TestLinkScoutVulnsGeneralSeesExploitPocs(t *testing.T) {
+	f := newScoutFixture(t, "general", FofaScoutAgentKey)
+	viScoutSeed(t, f.m)
+	f.addAsset("Tomcat")
+	f.e.linkScoutVulns(f.ctx(), f.task, f.intent, f.emit)
+	facts := scoutMarkedFacts(t, f, "vuln_intel_link")
+	if len(facts) != 1 {
+		t.Fatalf("应写出 1 条「测绘产品的已知漏洞」事实，实际 %d 条", len(facts))
+	}
+	_, text := factText(t, facts[0])
+	if !strings.Contains(text, "Tomcat RCE 利用") {
+		t.Fatalf("通用档应列出利用类的本地 PoC：\n%s", text)
+	}
+}
+
 func TestRunIntentLinksScoutVulns(t *testing.T) {
 	f := newScoutFixture(t, "general", FofaScoutAgentKey)
 	viScoutSeed(t, f.m)

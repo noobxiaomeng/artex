@@ -1,13 +1,19 @@
 # 通用档（默认档）。本节注释属于定义的一部分，改值前先读设计 §10.6 的三档对照表。
 key: general
 name: 通用
-version: "2026-12-04.1"
+version: "2026-12-10.1"
 summary: 现行标准渗透：全部等级登记并出报告；范围只记录不拦
 # low_severity_gate 是判定字段，不是装饰：SRC 档置 true 时低危默认不登记、不出报告。
 low_severity_gate: false
 prompt: { variant: "", tail: "" }
-rules: { target_destructive_action: "", evidence_only: true }   # 空 = 保持规则自身动作（deny）；evidence_only = 启用「只取证、不深入」规则类（通用档只验证、不深入）
-approval: { ask_timeout_seconds: 0, ask_timeout_action: "" }   # 0/空 = 用规则或全局设置
+# 2026-12-10 老大定（任务 #30 复盘 R1 / R11）：通用档的能力边界全部放开。此前通用档「只验证、不深入」
+# （evidence_only、只给信息收集 / 验证类 PoC、禁 clown-src），一次 benchmark 里 72 次拒绝有 67 次出自只取证
+# 规则类；现在这三处都放开。保留的硬线：范围照旧只记录（scope 一节没动）、目标侧破坏保持规则自身的动作
+# （deny）、宿主自保 / 数据外带规则不受档位影响。
+rules: { target_destructive_action: "", evidence_only: false }   # 空 = 保持规则自身动作（deny）；evidence_only = 启用「只取证、不深入」规则类（通用档不启用）
+# 转人工的审批等 1 秒没人答就放行（留痕）：无人值守是常态，审批不该挡路。0 / 空表示「用规则或全局设置」，
+# 所以写 1 秒。规则审批与模型裁决的 ask 都走这一对值；范围审批同样取它。
+approval: { ask_timeout_seconds: 1, ask_timeout_action: allow }
 scope:
   out_of_scope_action: record
   expansion_action: record
@@ -34,9 +40,10 @@ scope:
     - 8.8.8.8
     - dns.google
 # tools 三张表是判定字段（按工具名 / skill 目录名 / MCP 服务器名精确匹配），不是装饰。
-# 2026-12-04 定：clown-src 是「挖 SRC」才用得上的打法库——它的名字常驻提示词，调用时整篇正文注入并解锁它声明的 MCP；
-# 通用档没有必要带，只在 SRC 档可见。它声明的 MCP 若没有别的保留技能再声明，装配时跟着不连（server/assembly.go）。
-tools: { disabled_tools: [], disabled_skills: [clown-src], disabled_mcp: [] }
+# 2026-12-04 曾在通用档禁 clown-src（「挖 SRC」的打法库，名字常驻提示词，调用时整篇正文注入）；2026-12-10
+# 老大定通用档全部放开，三张表清空——通用档任务里它声明的 burp MCP 也跟着可连
+# （server/assembly.go 的 disabledSkillMCPs 不再剔它）。红队档照旧禁。
+tools: { disabled_tools: [], disabled_skills: [], disabled_mcp: [] }
 # PoC 知识库：本档位能检索、也能写入的类别（未分类的条目各档都可见；没配置 = 不限）。
-# 通用档只验证、不深入：利用类只给红队档。
-poc: { visible_categories: [recon, verify] }
+# 2026-12-10 起通用档利用类也可见（此前只给红队档）；SRC 档照旧只验证。
+poc: { visible_categories: [recon, verify, exploit] }

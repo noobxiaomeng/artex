@@ -31,3 +31,38 @@ func TestConfigFromEnv(t *testing.T) {
 		})
 	}
 }
+
+// A background task is how a process outlives one command (a listener, a long
+// exploit run), so it gets a bound of its own: an hour unless the operator sets
+// ARTEX_TOOL_BACKGROUND_TIMEOUT_S. It does not depend on the per-command bounds.
+func TestResolveBackgroundTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, timeout, background string
+		wantDefault, wantMax      time.Duration
+	}{
+		{"defaults", "", "", time.Hour, time.Hour},
+		{"operator bound", "", "1800", 30 * time.Minute, 30 * time.Minute},
+		{"independent of the command bound", "7200", "", time.Hour, time.Hour},
+		{"may be below the command maximum", "", "300", 5 * time.Minute, 5 * time.Minute},
+		{"invalid falls back", "", "abc", time.Hour, time.Hour},
+		{"overflow falls back", "", "999999999999999999", time.Hour, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvToolTimeoutS, tc.timeout)
+			t.Setenv(EnvToolBackgroundTimeoutS, tc.background)
+			c := FromEnv()
+			if c.ResolveBackgroundTimeout(0) != tc.wantDefault || c.ResolveBackgroundTimeout(math.MaxInt) != tc.wantMax ||
+				c.ResolveBackgroundTimeout(300000) != 5*time.Minute {
+				t.Fatalf("unexpected background bound: %+v", c)
+			}
+		})
+	}
+}
+
+// A Config built by hand (custom command tools) gets the background bound too.
+func TestResolveBackgroundTimeoutOfHandBuiltConfig(t *testing.T) {
+	c := Config{Timeout: 30 * time.Second}
+	if c.ResolveBackgroundTimeout(0) != time.Hour || c.ResolveBackgroundTimeout(math.MaxInt) != time.Hour {
+		t.Fatalf("hand-built config: background bound %v / %v", c.ResolveBackgroundTimeout(0), c.ResolveBackgroundTimeout(math.MaxInt))
+	}
+}

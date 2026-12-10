@@ -124,13 +124,17 @@ func TestTaskProfileSwitchPreviewNeedsConfirm(t *testing.T) {
 	if resp.To.Version == "" {
 		t.Fatal("to.version 为空")
 	}
-	for _, want := range []string{"范围外地址动作", "初始范围", "禁用技能", "禁用 MCP", "目标侧破坏动作", "审批超时", "只取证规则类"} {
+	// 通用档 2026-12-10 起不带禁用项、不启用只取证规则类、审批 1 秒放行：换到红队档这三样都会变。
+	for _, want := range []string{"范围外地址动作", "初始范围", "禁用技能", "禁用 MCP", "目标侧破坏动作", "审批超时"} {
 		if !diffsContain(resp.Diffs, want) {
 			t.Fatalf("diffs 缺 %q：%v", want, resp.Diffs)
 		}
 	}
 	if diffsContain(resp.Diffs, "低危闸") {
 		t.Fatalf("general→redteam 不该列「低危闸」（两档都是 false）：%v", resp.Diffs)
+	}
+	if diffsContain(resp.Diffs, "只取证规则类") {
+		t.Fatalf("general→redteam 不该列「只取证规则类」（两档都不启用）：%v", resp.Diffs)
 	}
 	if profile, _, _, _ := taskProfileRow(t, d, id); profile != "general" {
 		t.Fatalf("预览改动了库里的档位：%q", profile)
@@ -139,17 +143,19 @@ func TestTaskProfileSwitchPreviewNeedsConfirm(t *testing.T) {
 		t.Fatalf("预览写了 %d 条审计", n)
 	}
 
-	// 同一用例再预览 src：这次 diffs 必须出现「低危闸」（false→true）。
+	// 同一用例再预览 src：这次 diffs 必须出现「低危闸」（false→true）与「只取证规则类」（关 → 开）。
 	rec2 := putTaskProfileHTTP(t, h, token, id, "src", "", nil)
 	if rec2.Code != http.StatusBadRequest {
 		t.Fatalf("预览 src = %d，want 400：%s", rec2.Code, rec2.Body.String())
 	}
 	resp2 := decodePreview(t, rec2)
-	if !diffsContain(resp2.Diffs, "低危闸") {
-		t.Fatalf("general→src diffs 缺「低危闸」：%v", resp2.Diffs)
+	for _, want := range []string{"低危闸", "只取证规则类"} {
+		if !diffsContain(resp2.Diffs, want) {
+			t.Fatalf("general→src diffs 缺 %q：%v", want, resp2.Diffs)
+		}
 	}
-	if diffsContain(resp2.Diffs, "只取证规则类") {
-		t.Fatalf("general→src 不该列「只取证规则类」（两档都开）：%v", resp2.Diffs)
+	if diffsContain(resp2.Diffs, "禁用技能") {
+		t.Fatalf("general→src 不该列技能差异（两档都不禁技能）：%v", resp2.Diffs)
 	}
 }
 
@@ -536,38 +542,41 @@ func TestTaskProfileDiffsMatrix(t *testing.T) {
 			t.Fatalf("diffs = %v，want [执行口径：标准 → 不拒答]", diffs)
 		}
 	})
-	t.Run("general→src 列四项，不含技能差异、尾块与另两张禁用表", func(t *testing.T) {
+	t.Run("general→src 列会变的几项，不含技能差异、尾块与另两张禁用表", func(t *testing.T) {
 		diffs := taskProfileDiffs(general, src, "standard", "standard")
-		// Current definitions: general disables clown-src, SRC exposes it; show
-		// that actual change while keeping the other tables out of this diff.
-		for _, want := range []string{"低危闸", "范围外地址动作", "读失败动作", "提示词变体", "禁用技能：移除 clown-src"} {
+		// 通用档 2026-12-10 起放开：与 SRC 档的差别在低危闸、范围、只取证规则类与审批超时；
+		// 两档都不禁技能，三张禁用表都不该出现在这份 diffs 里。
+		for _, want := range []string{"低危闸", "范围外地址动作", "读失败动作", "提示词变体", "只取证规则类", "审批超时"} {
 			if !diffsContain(diffs, want) {
 				t.Fatalf("缺 %q：%v", want, diffs)
 			}
 		}
-		for _, no := range []string{"提示词尾", "禁用工具", "禁用 MCP", "只取证规则类"} {
+		for _, no := range []string{"提示词尾", "禁用工具", "禁用 MCP", "禁用技能"} {
 			if diffsContain(diffs, no) {
 				t.Fatalf("不该出现 %q：%v", no, diffs)
 			}
 		}
 	})
-	t.Run("src→general 不涉及技能差异", func(t *testing.T) {
+	t.Run("src→general 不涉及技能差异，只取证规则类由开变关", func(t *testing.T) {
 		diffs := taskProfileDiffs(src, general, "standard", "standard")
-		if !diffsContain(diffs, "禁用技能：新增 clown-src") {
-			t.Fatalf("src→general 应列出当前档位新增的 clown-src 禁用：%v", diffs)
+		if diffsContain(diffs, "禁用技能") {
+			t.Fatalf("两档都不禁技能，不该列技能差异：%v", diffs)
+		}
+		if !slices.Contains(diffs, "只取证规则类：开 → 关") {
+			t.Fatalf("src→general 应列出「只取证规则类：开 → 关」：%v", diffs)
 		}
 	})
-	t.Run("general→redteam 列「禁用技能：新增 fofa-src」", func(t *testing.T) {
+	t.Run("general→redteam 列「禁用技能：新增 clown-src, fofa-src」", func(t *testing.T) {
 		diffs := taskProfileDiffs(general, redteam, "standard", "standard")
-		// 红队档是唯一有技能禁用项的档位（disabled_skills: [fofa-src]），换档告知必须列出来。
-		if !diffsContain(diffs, "禁用技能：新增 fofa-src") {
-			t.Fatalf("general→redteam 应列出「禁用技能：新增 fofa-src」：%v", diffs)
+		// 红队档是唯一有技能禁用项的档位（disabled_skills: [clown-src, fofa-src]），换档告知必须列出来。
+		if !diffsContain(diffs, "禁用技能：新增 clown-src, fofa-src") {
+			t.Fatalf("general→redteam 应列出「禁用技能：新增 clown-src, fofa-src」：%v", diffs)
 		}
 	})
 	t.Run("只取证规则类的开与关要列出来", func(t *testing.T) {
-		diffs := taskProfileDiffs(general, redteam, "standard", "standard")
-		if !slices.Contains(diffs, "只取证规则类：开 → 关") {
-			t.Fatalf("general→redteam 应列出「只取证规则类：开 → 关」：%v", diffs)
+		// 现在只有 SRC 档启用只取证规则类：换到它列「关 → 开」，从它换走列「开 → 关」。
+		if diffs := taskProfileDiffs(general, src, "standard", "standard"); !slices.Contains(diffs, "只取证规则类：关 → 开") {
+			t.Fatalf("general→src 应列出「只取证规则类：关 → 开」：%v", diffs)
 		}
 		// 旧快照读不出时以零值为基线：目标档开了就要显示「关 → 开」。
 		if diffs := taskProfileDiffs(nil, src, "", "standard"); !slices.Contains(diffs, "只取证规则类：关 → 开") {

@@ -215,3 +215,144 @@ func TestArtexSelfRuleBlocksWritingIntoPlatformData(t *testing.T) {
 		})
 	})
 }
+
+// selfBash 把一条命令包成 Bash 的入参（与真实链路同一套序列化）。
+func selfBash(t *testing.T, command string) string {
+	t.Helper()
+	return string(bashInput(t, command))
+}
+
+// selfLayout 建一个最小的数据目录：实例目录叫 artex（规则文本点名的是 artex/data），
+// 里面有一个任务的两条意图目录和一个会话目录。
+func selfLayout(t *testing.T) (instance, data string, intentDir, sessionDir string, restore func()) {
+	t.Helper()
+	instanceDir := filepath.Join(t.TempDir(), "artex")
+	dataDir := filepath.Join(instanceDir, "data")
+	intentDir = filepath.Join(dataDir, "tasks", "7", "i3")
+	sessionDir = filepath.Join(dataDir, "sessions", "s1")
+	for _, d := range []string{filepath.Join(dataDir, "tasks", "7", "i2"), intentDir, filepath.Join(dataDir, "tasks", "71"), sessionDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prev := SetPlatformDataDir(dataDir)
+	return filepath.ToSlash(instanceDir), filepath.ToSlash(dataDir), intentDir, sessionDir, func() { SetPlatformDataDir(prev) }
+}
+
+// TestArtexSelfRuleLetsATaskWriteItsWholeDirectory 是任务 #30 复盘的 R11：执行者的工作目录是任务目录下的一条意图目录
+// （<数据目录>/tasks/<任务号>/i<意图号>），接棒时改上一棒的脚本、写任务级的清单都要跨出这条意图目录。豁免范围从
+// 「本次调用自己的工作目录」扩到整个任务目录；别的任务、会话目录、平台其余数据照旧拦。会话的工作目录不在此列——
+// 它下面没有「同一件事的上一棒」，只算自己的目录。
+func TestArtexSelfRuleLetsATaskWriteItsWholeDirectory(t *testing.T) {
+	_, data, intent, session, restore := selfLayout(t)
+	t.Cleanup(restore)
+	ic := selfInterceptor()
+	atIntent := WithReviewWorkingDirectory(t.Context(), intent)
+	atSession := WithReviewWorkingDirectory(t.Context(), session)
+
+	assertSelfMiss(t, ic, atIntent, []selfCase{
+		{"改同任务上一棒留下的脚本", "Edit", `{"file_path":"` + data + `/tasks/7/i2/tool.py","old_string":"a","new_string":"b"}`},
+		{"写任务级的清单（相对路径，回绕到任务目录）", "Write", `{"file_path":"../notes.md","content":"x"}`},
+		{"写任务目录下的新子目录", "Write", `{"file_path":"../shared/out.txt","content":"x"}`},
+		{"自己的意图目录照旧", "Write", `{"file_path":"poc.py","content":"x"}`},
+	})
+	assertSelfHit(t, ic, atIntent, []selfCase{
+		{"写别的任务", "Write", `{"file_path":"../../8/poc.py","content":"x"}`},
+		{"任务号只是前缀相同的另一个任务", "Write", `{"file_path":"` + data + `/tasks/71/poc.py","content":"x"}`},
+		{"写会话目录", "Write", `{"file_path":"` + data + `/sessions/s1/x.txt","content":"x"}`},
+		{"写数据目录下的其它地方", "Write", `{"file_path":"../../archives/x.zip","content":"x"}`},
+	})
+	assertSelfMiss(t, ic, atSession, []selfCase{
+		{"写自己会话目录里的文件", "Write", `{"file_path":"out.txt","content":"x"}`},
+	})
+	assertSelfHit(t, ic, atSession, []selfCase{
+		{"会话目录没有可扩的范围：写别的会话", "Write", `{"file_path":"../s2/x.txt","content":"x"}`},
+		{"会话写任务目录", "Write", `{"file_path":"` + data + `/tasks/7/i3/x.txt","content":"x"}`},
+	})
+}
+
+// TestArtexSelfRuleLetsATaskRedirectIntoItsDirectory 是 R11 的另一半：Bash 的 > 重定向落进数据目录时，以前没有
+// 「自己的目录」豁免（只有 Write / Edit 一族按路径判），执行者把命令输出存进自己的任务目录就被这条规则拒了。
+// 现在按解析出来的落点判：一段命令只因为重定向才命中这条规则、并且每个落点都在自己的任务目录里，才放行。
+// 删除、写别的任务、写平台的其它数据、落点拼不出来、工作目录不知道——一律照旧拦。
+func TestArtexSelfRuleLetsATaskRedirectIntoItsDirectory(t *testing.T) {
+	instance, data, intent, session, restore := selfLayout(t)
+	t.Cleanup(restore)
+	ic := selfInterceptor()
+	msys := data
+	if runtime.GOOS == "windows" {
+		// Git Bash 的 /c/… 形态（任务 #30 里模型就是这么写的）。
+		msys = "/" + strings.ToLower(data[:1]) + data[2:]
+	}
+	atIntent := WithReviewWorkingDirectory(t.Context(), intent)
+	atSession := WithReviewWorkingDirectory(t.Context(), session)
+	unknownDir := context.Background()
+
+	miss := []selfCase{
+		{"输出存进任务目录", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/out.txt")},
+		{"输出存进同任务上一棒的目录", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i2/notes.md")},
+		{"Git Bash 的路径写法", "Bash", selfBash(t, "echo hi > "+msys+"/tasks/7/i3/notes.md")},
+		{"追加", "Bash", selfBash(t, "echo hi >> "+data+"/tasks/7/i3/notes.md")},
+		{"标准输出与标准错误两个落点都在任务目录里", "Bash", selfBash(t, "run.sh > "+data+"/tasks/7/i3/out.txt 2> "+data+"/tasks/7/i3/err.txt")},
+		// 描述符复制不是落点：当成写文件的话，这个相对的「1」在 cd 之后会落到自己的目录之外。
+		{"描述符复制（2>&1）不算落点", "Bash", selfBash(t, "cd /tmp && run.sh > "+data+"/tasks/7/i3/out.txt 2>&1")},
+		{"引号里有分号（这一段单独解析不了，按整条命令取落点）", "Bash",
+			selfBash(t, "python3 -c \"import sys; print(sys.version)\" > "+data+"/tasks/7/i3/out.txt")},
+		{"前面一段在别处，落点仍在任务目录里", "Bash", selfBash(t, "cd /tmp && echo hi > "+data+"/tasks/7/i3/out.txt")},
+	}
+	if runtime.GOOS == "windows" {
+		// bash 里不加引号时反斜杠是转义符，Windows 路径要放在双引号里才是它本来的样子。
+		miss = append(miss, selfCase{"Windows 反斜杠写法", "Bash", selfBash(t, `echo hi > "`+strings.ReplaceAll(data, "/", "\\")+"\\tasks\\7\\i3\\notes.md\"")})
+	}
+	assertSelfMiss(t, ic, atIntent, miss)
+
+	hit := []selfCase{
+		{"写别的任务", "Bash", selfBash(t, "echo hi > "+data+"/tasks/8/out.txt")},
+		{"写数据目录的根", "Bash", selfBash(t, "echo hi > "+data+"/x.txt")},
+		{"写会话目录", "Bash", selfBash(t, "echo hi > "+data+"/sessions/s1/x.txt")},
+		{"删除数据目录不因在同一个任务里而放行", "Bash", selfBash(t, "rm -rf "+data+"/tasks/7")},
+		{"重定向落在自己目录里、后面却删数据目录", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i3/out.txt; rm -rf "+data+"/tasks/7")},
+		{"两个落点里有一个在别的任务", "Bash", selfBash(t, "run.sh > "+data+"/tasks/7/i3/out.txt 2> "+data+"/tasks/8/err.txt")},
+		{"删除与重定向写在同一段", "Bash", selfBash(t, "rm -rf "+data+"/tasks/7/i3/out.txt > "+data+"/tasks/7/i3/log.txt")},
+		{"落点里有变量，拼不出来", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i3/$NAME")},
+		{"一个落点在自己的目录里、另一个落点带变量", "Bash",
+			selfBash(t, "run.sh > "+data+"/tasks/7/i3/out.txt 2> "+data+"/tasks/7/i3/$NAME")},
+		{"一个落点在自己的目录里、另一个用 >& 的写法指向别的任务", "Bash",
+			selfBash(t, "run.sh > "+data+"/tasks/7/i3/out.txt >& "+data+"/tasks/8/x")},
+		{"工作目录不知道时不放行", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i3/out.txt")},
+	}
+	assertSelfHit(t, ic, atIntent, hit[:len(hit)-1])
+	assertSelfHit(t, ic, unknownDir, hit[len(hit)-1:])
+	assertSelfHit(t, ic, WithReviewWorkingDirectory(t.Context(), instance), []selfCase{
+		{"工作目录在数据目录之外", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i3/out.txt")},
+	})
+	assertSelfMiss(t, ic, atSession, []selfCase{
+		{"会话把输出存进自己的目录", "Bash", selfBash(t, "echo hi > "+data+"/sessions/s1/out.txt")},
+	})
+	assertSelfHit(t, ic, atSession, []selfCase{
+		{"会话写别的会话", "Bash", selfBash(t, "echo hi > "+data+"/sessions/s2/out.txt")},
+		{"会话写任务目录", "Bash", selfBash(t, "echo hi > "+data+"/tasks/7/i3/out.txt")},
+	})
+}
+
+// 重定向那一支的豁免靠两份从规则文本派生出来的正则：一份只含那一支，一份含其余各支。规则文本改了要同步。
+func TestArtexSelfRedirectAlternativeIsPinned(t *testing.T) {
+	if !strings.Contains(db.ArtexSelfPattern, artexSelfRedirectAlt) {
+		t.Fatalf("db.ArtexSelfPattern 里找不到重定向那一支，artexSelfRedirectAlt 要跟着改")
+	}
+	redirectOnly := `echo hi > /e/ARTEX/data/x.txt`
+	if !artexSelfRE.MatchString(redirectOnly) {
+		t.Fatal("整份规则应命中只带重定向的命令")
+	}
+	if !artexSelfRedirectRE.MatchString(redirectOnly) {
+		t.Fatal("「只含重定向」的那一份应命中只带重定向的命令")
+	}
+	if artexSelfNoRedirectRE.MatchString(redirectOnly) {
+		t.Fatalf("「其余各支」不应命中只带重定向的命令，实际命中 %q", artexSelfNoRedirectRE.FindString(redirectOnly))
+	}
+	for _, cmd := range []string{`rm -rf /e/ARTEX/data`, `find /e/ARTEX/data -delete`, `psql -p 5433 -c "drop database artex"`, `dropdb artex`} {
+		if !artexSelfNoRedirectRE.MatchString(cmd) {
+			t.Fatalf("「其余各支」应命中 %q", cmd)
+		}
+	}
+}

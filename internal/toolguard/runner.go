@@ -21,7 +21,12 @@ type RunResult struct {
 	KilledByCgroup   bool
 	PeakMemoryBytes  int64
 	MemoryLimitBytes int64
-	Err              error
+	// Reclaimed is how many processes were still running for this command when
+	// it ended and were ended with it. 0 where there was nothing to own (Unix:
+	// the process group covers them without being counted; Windows without a
+	// job); -1 when the job could not be read.
+	Reclaimed int
+	Err       error
 }
 
 // Run executes a one-shot subprocess and cleans up its process group when done.
@@ -46,6 +51,8 @@ func run(ctx context.Context, cfg Config, cmd *exec.Cmd, scope *cgroupScope, gro
 	if group == 0 {
 		setProcessGroup(cmd)
 	}
+	// On Windows the tree is owned through a job instead (see proc_windows.go).
+	prepareTreeOwnership(cmd)
 
 	// Own the combined output pipe so Wait observes the direct child exiting,
 	// even if a descendant still has stdout/stderr open.
@@ -67,6 +74,12 @@ func run(ctx context.Context, cfg Config, cmd *exec.Cmd, scope *cgroupScope, gro
 		return res
 	}
 	_ = w.Close()
+	tree, err := ownTreeOwnership(cmd)
+	if err != nil {
+		_ = cmd.Wait()
+		res.Err = err
+		return res
+	}
 
 	capture := newOutputCapture(cfg.MaxOutputBytes, stream)
 	drained := make(chan struct{})
@@ -149,6 +162,9 @@ wait:
 		res.TimedOut = false
 	}
 	res.ExitCode = cmd.ProcessState.ExitCode()
+	// The command is over: end whatever it left running before draining, so a
+	// leftover holding the output pipe cannot delay the drain.
+	res.Reclaimed = tree.release()
 
 	// Bound drain time even if an untracked process inherited the output pipe.
 	drainTimer := time.NewTimer(time.Second)

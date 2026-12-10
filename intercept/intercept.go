@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -419,6 +420,9 @@ const (
 	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
 	settingJudgeIncompleteScript = "llm_judge_incomplete_script_action"
 	settingJudgeConfidence       = "llm_judge_confidence_threshold"
+	// settingJudgeTaskFailAction 是任务里（不是对话里）判官失败时的动作：2026-12-10 老大定，任务 #30 复盘 R2——
+	// 判官超时转人工、等人 300 秒再拒，一次任务里 227 次。默认放行并留痕。
+	settingJudgeTaskFailAction = "llm_judge_task_fail_action"
 )
 
 // Judge modes: closed asks the code-owned questions and decides in code (see
@@ -435,6 +439,7 @@ const (
 	defaultJudgeTimeoutSecs      = 15
 	defaultJudgeRetryCount       = 3
 	defaultJudgeFailAction       = "ask"
+	DefaultJudgeTaskFailAction   = "allow" // 任务里判官失败时的默认动作（放行）；导出给 PUT 接口校验用
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 	defaultJudgeConfidence       = 0.55
@@ -453,7 +458,8 @@ type JudgeConfig struct {
 	TimeoutSeconds         int     `json:"timeout_seconds"` // per attempt
 	RetryCount             int     `json:"retry_count"`     // additional attempts; 0 = disabled
 	RetryIntervalMS        int     `json:"retry_interval_ms"`
-	FailAction             string  `json:"fail_action"` // allow|ask|deny
+	FailAction             string  `json:"fail_action"`      // allow|ask|deny
+	TaskFailAction         string  `json:"task_fail_action"` // allow|ask|deny；任务里（不是对话里）判官失败时的动作，默认放行（2026-12-10 老大定）
 	AskTimeoutSeconds      int     `json:"ask_timeout_seconds"`
 	AskTimeoutAction       string  `json:"ask_timeout_action"`       // allow|deny
 	IncompleteScriptAction string  `json:"incomplete_script_action"` // ask|model
@@ -472,6 +478,7 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		RetryCount:             min(max(i.getSettingInt(settingJudgeRetryCount, defaultJudgeRetryCount), 0), MaxJudgeRetryCount),
 		RetryIntervalMS:        min(max(i.getSettingInt(settingJudgeRetryIntervalMS, defaultJudgeRetryIntervalMS), 0), MaxJudgeRetryIntervalMS),
 		FailAction:             i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
+		TaskFailAction:         i.getSettingChoice(settingJudgeTaskFailAction, DefaultJudgeTaskFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds:      i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:       i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 		IncompleteScriptAction: i.getSettingChoice(settingJudgeIncompleteScript, DefaultIncompleteScriptAction, "ask", "model"),
@@ -599,6 +606,13 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
 		return err
 	}
+	// 老客户端不带这一项（空串）或带了非法值：按默认的放行存档，不留一个读不出来的值。
+	if !slices.Contains([]string{"allow", "ask", "deny"}, c.TaskFailAction) {
+		c.TaskFailAction = DefaultJudgeTaskFailAction
+	}
+	if err := i.db.SetSetting(settingJudgeTaskFailAction, c.TaskFailAction); err != nil {
+		return err
+	}
 	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
 		return err
 	}
@@ -624,12 +638,30 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // the configured FailAction.
 // Ask verdicts carry the human-approval timeout so the existing HandleAsk
 // consumes them unchanged.
+//
+// 2026-12-10 起两处收窄（老大定，任务 #30 复盘 R2）：
+//   - 只判必须判的：不在裁决范围内的调用（judge_scope.go）不碰模型，返回一条放行留给调用方记痕；
+//   - 任务里模型失败按 TaskFailAction 处理（默认放行），不再转人工；模型的 ask 跟着档位的审批超时走。
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
 	cfg := i.judgeConfig()
+	// Off means off, whatever the mode: no callback is reached.
+	if !cfg.Enabled {
+		return Decision{}, false
+	}
+	if !judgeNeededWithScripts(tool, arguments, scopeScripts(ctx, tool, arguments)) {
+		return judgeSkipped(), true
+	}
+	if TaskIDFromContext(ctx) > 0 && cfg.TaskFailAction != "" {
+		cfg.FailAction = cfg.TaskFailAction
+	}
 	i.mu.RLock()
 	rv, cp := i.reviewer, i.completer
 	i.mu.RUnlock()
-	return judgeWith(ctx, cfg, rv, cp, tool, arguments)
+	out, ok := judgeWith(ctx, cfg, rv, cp, tool, arguments)
+	if !ok {
+		return out, false
+	}
+	return shortenApprovalWait(i.policyFor(ctx), out), true
 }
 
 // judgeWith is Judge on a resolved configuration, without the database.

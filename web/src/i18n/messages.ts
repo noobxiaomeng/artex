@@ -203,6 +203,8 @@ export const messages = {
   "mode.profile": ["档位「{{name}}」", "Tier: {{name}}"],
   "mode.seedEnabled": ["推荐开启首个意图（创建即开跑）", "Enable the first intent (start on creation)"],
   "mode.seedDisabled": ["默认关闭首个意图（先规划再执行）", "First intent disabled (plan before execution)"],
+  "mode.noCoverage": ["建任务默认不算资产覆盖度（不催覆盖）", "Asset coverage off by default (no coverage nudges)"],
+  "mode.noAutoReview": ["不自动派生会话：复测、报告、定时整理等触发器都不为这个任务起", "No automatic conversations: retest, report and scheduled triggers do not fire for this task"],
   "mode.pipeline": ["阶段流水线", "Stage pipeline"],
   "mode.pipelineHelp": ["阻塞闸门没过不进下一阶段；这也是写进任务简报的推进口径。审批类闸门只认人工，不阻塞推进。", "Blocking gates must pass before advancing to the next stage. Approval gates require manual action but do not block progression."],
   "mode.budget": ["预算", "Budget"],

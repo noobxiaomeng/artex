@@ -45,6 +45,22 @@ func TestLoadGeneral(t *testing.T) {
 	}
 }
 
+// TestGeneralApprovalsAutoAllow 通用档的审批实质上不挡路：转人工的审批等 1 秒没人答就放行（留痕）。
+// 2026-12-10 老大定（任务 #30 复盘 R2）：无人值守是常态，审批不该成为跑分的瓶颈。0 / 空表示「沿用规则或
+// 全局设置」，所以写 1 秒；范围（scope）照旧只记录，这一对值只影响偶发的规则审批与模型裁决的 ask。
+func TestGeneralApprovalsAutoAllow(t *testing.T) {
+	d, err := Load("general")
+	if err != nil {
+		t.Fatalf("Load(general) 报错: %v", err)
+	}
+	if got, want := d.Approval.AskTimeoutSeconds, 1; got != want {
+		t.Fatalf("通用档 ask_timeout_seconds = %d，期望 %d", got, want)
+	}
+	if got, want := d.Approval.AskTimeoutAction, "allow"; got != want {
+		t.Fatalf("通用档 ask_timeout_action = %q，期望 %q", got, want)
+	}
+}
+
 func TestLoadSrc(t *testing.T) {
 	d, err := Load("src")
 	if err != nil {
@@ -169,10 +185,10 @@ func TestDefaultMatchesLoadGeneral(t *testing.T) {
 	}
 }
 
-// TestGeneralDisablesOnlySrcSkillAndHasNoTails 通用档只禁 SRC 挖掘的打法库，其余不过滤、不加提示词尾巴。
-// 2026-12-04 老大定：clown-src 是「挖 SRC」才用得上的技能（名字常驻提示词，调用时整篇正文注入），
-// 通用档没有必要带；SRC 档照旧可见。
-func TestGeneralDisablesOnlySrcSkillAndHasNoTails(t *testing.T) {
+// TestGeneralFiltersNothingAndHasNoTails 通用档不过滤任何工具 / 技能 / MCP，也不加提示词尾巴。
+// 2026-12-04 曾禁 clown-src；2026-12-10 老大定（任务 #30 复盘 R1）：通用档的能力边界全部放开，
+// 三张禁用表都清空。
+func TestGeneralFiltersNothingAndHasNoTails(t *testing.T) {
 	d, err := Load("general")
 	if err != nil {
 		t.Fatalf("Load(general) 报错: %v", err)
@@ -180,8 +196,8 @@ func TestGeneralDisablesOnlySrcSkillAndHasNoTails(t *testing.T) {
 	if len(d.Tools.DisabledTools) != 0 {
 		t.Fatalf("通用档 disabled_tools 应为空: %v", d.Tools.DisabledTools)
 	}
-	if !reflect.DeepEqual(d.Tools.DisabledSkills, []string{"clown-src"}) {
-		t.Fatalf("通用档 disabled_skills 应只有 clown-src: %v", d.Tools.DisabledSkills)
+	if len(d.Tools.DisabledSkills) != 0 {
+		t.Fatalf("通用档 disabled_skills 应为空: %v", d.Tools.DisabledSkills)
 	}
 	if len(d.Tools.DisabledMCP) != 0 {
 		t.Fatalf("通用档 disabled_mcp 应为空: %v", d.Tools.DisabledMCP)
@@ -194,14 +210,15 @@ func TestGeneralDisablesOnlySrcSkillAndHasNoTails(t *testing.T) {
 	}
 }
 
-// TestClownSrcIsSrcOnly clown-src 只在 SRC 档可见：通用档与红队档都禁掉。哪一边的禁用表被改动，这条都会红。
-func TestClownSrcIsSrcOnly(t *testing.T) {
+// TestClownSrcHiddenInRedteamOnly clown-src 只在红队档不可见：通用档与 SRC 档都可见
+// （2026-12-10 起通用档放开；此前通用档也禁）。哪一边的禁用表被改动，这条都会红。
+func TestClownSrcHiddenInRedteamOnly(t *testing.T) {
 	cases := []struct {
 		name    string
 		key     string
 		disable bool
 	}{
-		{"通用档禁掉", "general", true},
+		{"通用档可见", "general", false},
 		{"SRC 档可见", "src", false},
 		{"红队档禁掉", "redteam", true},
 	}
@@ -259,8 +276,8 @@ func TestParseDefinitionEnumMatrix(t *testing.T) {
 		{"expansion_action 越界", "expansion_action: record", "expansion_action: ask"},
 		{"load_failure_action 越界", "load_failure_action: allow", "load_failure_action: record"},
 		{"target_destructive_action 越界", `target_destructive_action: ""`, `target_destructive_action: prompt`},
-		{"ask_timeout_action 越界", `ask_timeout_action: ""`, `ask_timeout_action: block`},
-		{"ask_timeout_seconds 负数", "ask_timeout_seconds: 0", "ask_timeout_seconds: -1"},
+		{"ask_timeout_action 越界", `ask_timeout_action: allow`, `ask_timeout_action: block`},
+		{"ask_timeout_seconds 负数", "ask_timeout_seconds: 1", "ask_timeout_seconds: -1"},
 	}
 	for _, c := range cases {
 		raw := strings.Replace(base, c.old, c.new, 1)
@@ -288,7 +305,7 @@ func TestParseDefinitionRejectsEmptyVersion(t *testing.T) {
 // 旧快照就会被当成最新（3.5 只取证那次的教训）。定义改了这条就会红——升版本号，再把这里的钉子更新。
 func TestDefinitionVersionPinnedWithContent(t *testing.T) {
 	pinned := map[string]string{
-		"general": "2026-12-04.1@dcbc490c15ef1a26",
+		"general": "2026-12-10.1@52b68f0fca156c3f",
 		"src":     "2026-12-02.2@809d9e408cff0d6b",
 		"redteam": "2026-12-02.1@211fa218fcef7b60",
 	}
@@ -681,13 +698,14 @@ func TestRuntimeContextRoundTrip(t *testing.T) {
 	}
 }
 
-// PoC 类别可见性：三个内嵌档位都要显式配置（期望值写死，不拿默认值自比）；只有红队档看得到利用类。
+// PoC 类别可见性：三个内嵌档位都要显式配置（期望值写死，不拿默认值自比）。
+// 2026-12-10 老大定：通用档的能力边界全部放开，利用类对通用档与红队档可见，只有 SRC 档看不到。
 func TestPocVisibleCategoriesPerProfile(t *testing.T) {
 	tests := []struct {
 		key        string
 		categories []string
 	}{
-		{key: "general", categories: []string{"recon", "verify"}},
+		{key: "general", categories: []string{"recon", "verify", "exploit"}},
 		{key: "src", categories: []string{"recon", "verify"}},
 		{key: "redteam", categories: []string{"recon", "verify", "exploit"}},
 	}
@@ -705,7 +723,7 @@ func TestPocVisibleCategoriesPerProfile(t *testing.T) {
 }
 
 // pocLine 是通用档里 PoC 一节的写法；下面的用例都从它出发去改。
-const pocLine = "poc: { visible_categories: [recon, verify] }"
+const pocLine = "poc: { visible_categories: [recon, verify, exploit] }"
 
 // generalYAMLWithPocLine 读通用档的定义，并确认 PoC 那一行还是用例认识的写法（恰好出现一次）。
 func generalYAMLWithPocLine(t *testing.T) string {
@@ -797,13 +815,14 @@ func TestSnapshotWithoutPocSectionParsesUnrestricted(t *testing.T) {
 	}
 }
 
-// 只取证规则类（3.5）：通用档与 SRC 档启用（只验证、不深入），红队档不启用。
+// 只取证规则类（3.5）：SRC 档启用（只验证、不深入），红队档不启用；通用档 2026-12-10 起也不再启用
+// （老大定：通用档的能力边界全部放开，任务 #30 复盘里 72 次拒绝有 67 次出自这一类）。
 func TestEvidenceOnlyPerProfile(t *testing.T) {
 	tests := []struct {
 		key  string
 		want bool
 	}{
-		{key: "general", want: true},
+		{key: "general", want: false},
 		{key: "src", want: true},
 		{key: "redteam", want: false},
 	}
@@ -821,14 +840,15 @@ func TestEvidenceOnlyPerProfile(t *testing.T) {
 }
 
 // 不写 evidence_only 是合法的：3.5 之前的定义就是没有这个键，含义是不启用。
+// 基准取 SRC 档（通用档 2026-12-10 起写的是 false，拆掉它测不出「写着的键被读走」）。
 func TestDefinitionWithoutEvidenceOnlyParsesOff(t *testing.T) {
-	base := string(mustYAML(t, "general"))
+	base := string(mustYAML(t, "src"))
 	const written = ", evidence_only: true"
 	if strings.Count(base, written) != 1 {
-		t.Fatalf("通用档里 %q 应恰好出现一次，实际 yaml：\n%s", written, base)
+		t.Fatalf("SRC 档里 %q 应恰好出现一次，实际 yaml：\n%s", written, base)
 	}
 	raw := strings.Replace(base, written, "", 1)
-	d, err := parseDefinition("general", []byte(raw))
+	d, err := parseDefinition("src", []byte(raw))
 	if err != nil {
 		t.Fatalf("没写 evidence_only 的定义应能解析: %v", err)
 	}
@@ -839,8 +859,13 @@ func TestDefinitionWithoutEvidenceOnlyParsesOff(t *testing.T) {
 
 // 3.5 之前建的任务快照里没有 evidence_only：要读得出来，且不启用这一类规则
 // （存量任务的口径不随这次改版变；要让它们启用，换一次档重建快照）。
+// 基准取 SRC 档：通用档 2026-12-10 起是 false，快照里不带这个键，拿它当基准测不到「老快照」。
 func TestSnapshotWithoutEvidenceOnlyParsesOff(t *testing.T) {
-	snap, err := Default().Snapshot()
+	src, err := Load("src")
+	if err != nil {
+		t.Fatalf("Load(src) 报错: %v", err)
+	}
+	snap, err := src.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot() 报错: %v", err)
 	}
@@ -872,7 +897,7 @@ func TestSnapshotWithoutEvidenceOnlyParsesOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("重新序列化快照失败: %v", err)
 	}
-	got, err := ParseSnapshot("general", old)
+	got, err := ParseSnapshot("src", old)
 	if err != nil {
 		t.Fatalf("没有 evidence_only 的老快照应能解析: %v", err)
 	}
@@ -881,30 +906,33 @@ func TestSnapshotWithoutEvidenceOnlyParsesOff(t *testing.T) {
 	}
 }
 
-// 红队档不写这个键，快照里也就没有它：3.5 之前建的红队任务，快照逐字节不变
-// （换回旧版本时只有通用 / SRC 任务会遇到「快照多一个键」）。
+// 不写这个键的档位，快照里也就没有它：3.5 之前建的红队任务，快照逐字节不变
+// （换回旧版本时只有通用 / SRC 任务会遇到「快照多一个键」）。通用档 2026-12-10 起写 false，
+// omitempty 之下同样不带键——它与 3.5 之前红队任务的同理性由第一条断言钉住。
 func TestRedteamSnapshotOmitsEvidenceOnly(t *testing.T) {
-	redteam, err := Load("redteam")
+	for _, key := range []string{"redteam", "general"} {
+		d, err := Load(key)
+		if err != nil {
+			t.Fatalf("Load(%s) 报错: %v", key, err)
+		}
+		snap, err := d.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot() 报错: %v", err)
+		}
+		if strings.Contains(string(snap), "evidence_only") {
+			t.Fatalf("%s 档快照里不应出现 evidence_only：%s", key, snap)
+		}
+	}
+	// 对照：SRC 档的快照带着它，并且解析回来是开（否则上面那条断言什么都没证明）。
+	src, err := Load("src")
 	if err != nil {
-		t.Fatalf("Load(redteam) 报错: %v", err)
+		t.Fatalf("Load(src) 报错: %v", err)
 	}
-	snap, err := redteam.Snapshot()
-	if err != nil {
-		t.Fatalf("Snapshot() 报错: %v", err)
-	}
-	if strings.Contains(string(snap), "evidence_only") {
-		t.Fatalf("红队档快照里不应出现 evidence_only：%s", snap)
-	}
-	// 对照：通用档的快照带着它，并且解析回来是开（否则上面那条断言什么都没证明）。
-	general, err := Load("general")
-	if err != nil {
-		t.Fatalf("Load(general) 报错: %v", err)
-	}
-	snap, err = general.Snapshot()
+	snap, err := src.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot() 报错: %v", err)
 	}
 	if !strings.Contains(string(snap), `"evidence_only":true`) {
-		t.Fatalf("通用档快照里应有 \"evidence_only\":true：%s", snap)
+		t.Fatalf("SRC 档快照里应有 \"evidence_only\":true：%s", snap)
 	}
 }

@@ -28,14 +28,14 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 	ic := intercept.New(d)
 	// 全局设置必须按「键是否设过」还原，不是按「读到的现值」：键本来不存在时写回现值会
 	// 凭空留行；键已存在且是别处留下的脏值时，写回等于承认它。这两组键正是本用例会写
-	// 的（SetEnabledTools + SetJudgeConfig 的 12 个 llm_judge_* 键）。快照必须在第一次
+	// 的（SetEnabledTools + SetJudgeConfig 的 13 个 llm_judge_* 键）。快照必须在第一次
 	// 写设置之前取。
 	settingsRestore := captureSettings(t, d,
 		"intercept_enabled_tools",
 		"llm_judge_enabled", "llm_judge_mode", "llm_judge_profile_id", "llm_judge_prompt",
 		"llm_judge_timeout_seconds", "llm_judge_retry_count", "llm_judge_retry_interval_ms",
 		"llm_judge_fail_action", "llm_judge_ask_timeout_seconds", "llm_judge_ask_timeout_action",
-		"llm_judge_incomplete_script_action", "llm_judge_confidence_threshold",
+		"llm_judge_incomplete_script_action", "llm_judge_confidence_threshold", "llm_judge_task_fail_action",
 	)
 	t.Cleanup(func() { settingsRestore.restore(t) })
 	if err := ic.SetEnabledTools([]string{"ApprovalAuditProbe"}); err != nil {
